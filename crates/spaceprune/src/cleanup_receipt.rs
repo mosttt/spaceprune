@@ -84,7 +84,19 @@ pub fn unfinished_cleanup_items(
                 }
             });
             items.push(UnfinishedCleanupItem {
-                file_usage: in_use.then(|| failure.file_usage.clone()).flatten(),
+                file_usage: if in_use
+                    || (failure
+                        .io_failure
+                        .as_ref()
+                        .is_some_and(|io| io.kind == crate::api::IoFailureKind::AccessDenied)
+                        && matches!(
+                            failure.authorization,
+                            None | Some(crate::api::PermissionOutcome::Granted)
+                        )) {
+                    failure.file_usage.clone()
+                } else {
+                    None
+                },
                 module_id: group.module_id.clone(),
                 task_id: group.task_id.clone(),
                 item_id: failure.item_id.clone(),

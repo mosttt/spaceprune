@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 import sys
 
 root = pathlib.Path(os.environ["SPACEPRUNE_DOCKER_FIXTURE"])
@@ -28,8 +29,11 @@ elif args[-1] == "--help":
         sys.exit(1)
     print("--format --builder --filter --no-trunc --no-prune --size")
 elif args[:2] == ["buildx", "du"]:
-    assert args == ["buildx", "du", "--builder", "default", "--format", "json"]
+    assert args[:6] == ["buildx", "du", "--builder", "default", "--format", "json"]
+    assert len(args) == 6 or (len(args) == 8 and args[6] == "--filter" and args[7].startswith("id=^("))
     for name in state["caches"]:
+        if len(args) == 8 and not re.fullmatch(args[7][3:], name):
+            continue
         print(json.dumps({"ID": name, "Size": "123B", "Reclaimable": True, "Description": "fixture cache"}))
 elif args[:2] == ["buildx", "prune"]:
     assert args[:7] == ["buildx", "prune", "--builder", "default", "--force", "--all", "--filter"]

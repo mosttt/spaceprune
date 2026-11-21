@@ -66,10 +66,23 @@ impl Runner for Engine {
         }
         if args.starts_with(&["buildx", "du"]) {
             assert_eq!(
-                args,
-                &["buildx", "du", "--builder", "default", "--format", "json"]
+                &args[..6],
+                ["buildx", "du", "--builder", "default", "--format", "json"]
             );
-            return Ok(self.objects.borrow().iter().map(|id|json!({"ID":id,"Parents":self.parents.borrow().get(id),"Size":if id=="cacheone"{"123B"}else{"1.5GB"},"Reclaimable":!self.becomes_busy.get(),"Description":"fixture"}).to_string()).collect::<Vec<_>>().join("\n"));
+            let filter = match &args[6..] {
+                [] => None,
+                ["--filter", pattern] => Some(
+                    pattern
+                        .strip_prefix("id=^(")
+                        .unwrap()
+                        .strip_suffix(")$")
+                        .unwrap()
+                        .split('|')
+                        .collect::<Vec<_>>(),
+                ),
+                _ => panic!("unexpected inventory arguments {args:?}"),
+            };
+            return Ok(self.objects.borrow().iter().filter(|id|filter.as_ref().is_none_or(|ids|ids.contains(&id.as_str()))).map(|id|json!({"ID":id,"Parents":self.parents.borrow().get(id),"Size":if id=="cacheone"{"123B"}else{"1.5GB"},"Reclaimable":!self.becomes_busy.get(),"Description":"fixture"}).to_string()).collect::<Vec<_>>().join("\n"));
         }
         if args.starts_with(&["buildx", "prune"]) {
             assert_eq!(
@@ -92,6 +105,7 @@ impl Runner for Engine {
                 .unwrap()
                 .strip_suffix('$')
                 .unwrap();
+            assert!(inventory::valid_id(DockerKind::BuildCache, id));
             let referenced = self.objects.borrow().iter().any(|child| {
                 self.parents
                     .borrow()
@@ -175,6 +189,15 @@ fn an_unselected_cache_child_is_never_added_to_make_a_parent_removable() {
         .unwrap();
     assert_eq!(result.succeeded, 0);
     assert_eq!(result.failures.len(), 1);
+    assert!(result.failures[0].message.contains("references"));
+    assert!(
+        !engine
+            .calls
+            .borrow()
+            .iter()
+            .any(|args| args.get(1).is_some_and(|arg| arg == "prune")
+                && !args.contains(&"--help".into()))
+    );
     assert_eq!(*engine.objects.borrow(), ["cacheone", "cachetwo"]);
 }
 #[test]
@@ -387,6 +410,10 @@ fn an_already_removed_selected_object_is_an_idempotent_zero_byte_success() {
 #[test]
 fn an_earlier_prune_removing_another_selection_does_not_create_a_failure_or_double_count() {
     let engine = Engine::new();
+    engine
+        .parents
+        .borrow_mut()
+        .insert("cacheone".into(), vec!["cachetwo".into()]);
     let scanned = scan(&engine);
     engine.objects.borrow_mut().push("arrivedlater".into());
     struct Cascade<'a>(&'a Engine);
@@ -554,4 +581,129 @@ fn shared_build_cache_counts_no_exclusive_layer_bytes() {
         assert_eq!(result[0].bytes, Some(12_000_000));
         assert_eq!(result[0].reclaimable_bytes, expected);
     }
+}
+
+#[test]
+fn cache_rounds_bound_native_calls_and_exclude_unselected_ids() {
+    let engine = Engine::new();
+    *engine.objects.borrow_mut() = (0..65).map(|i| format!("cache{i}")).collect();
+    let scanned = scan(&engine);
+    engine.objects.borrow_mut().push("cache12345".into());
+    engine.calls.borrow_mut().clear();
+    let result = DockerHandler(DockerKind::BuildCache)
+        .clean_with(
+            &DockerKind::BuildCache.task(),
+            &scanned.items,
+            &NullProgress,
+            &OperationContext::default(),
+            &engine,
+        )
+        .unwrap();
+    assert_eq!(result.succeeded, 65);
+    assert_eq!(*engine.objects.borrow(), ["cache12345"]);
+    let calls = engine.calls.borrow();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|args| args.get(1).is_some_and(|a| a == "prune")
+                && !args.contains(&"--help".into()))
+            .count(),
+        65
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|args| args.get(1).is_some_and(|a| a == "du") && args.len() == 6)
+            .count(),
+        3
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|args| args.contains(&"--help".into()))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn timeout_reports_whether_mutation_was_dispatched_and_stops_later_batches() {
+    struct Timeout<'a>(&'a Engine, bool, Cell<usize>);
+    impl Runner for Timeout<'_> {
+        fn run(
+            &self,
+            endpoint: Option<&str>,
+            args: &[&str],
+            context: &OperationContext,
+        ) -> PluginResult<String> {
+            if !args.contains(&"--help") {
+                if args.starts_with(&["buildx", "prune"]) {
+                    self.2.set(self.2.get() + 1);
+                }
+                if args.starts_with(&["buildx", if self.1 { "prune" } else { "du" }]) {
+                    return Err(PluginError::new("docker-timeout", "fixture timeout"));
+                }
+            }
+            self.0.run(endpoint, args, context)
+        }
+    }
+    for dispatched in [false, true] {
+        let engine = Engine::new();
+        *engine.objects.borrow_mut() = (0..35).map(|i| format!("cache{i}")).collect();
+        let scanned = scan(&engine);
+        let runner = Timeout(&engine, dispatched, Cell::new(0));
+        let result = DockerHandler(DockerKind::BuildCache)
+            .clean_with(
+                &DockerKind::BuildCache.task(),
+                &scanned.items,
+                &NullProgress,
+                &OperationContext::default(),
+                &runner,
+            )
+            .unwrap();
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.outcomes.len(), 35);
+        assert_eq!(runner.2.get(), usize::from(dispatched));
+        assert_eq!(
+            result
+                .outcomes
+                .iter()
+                .filter(|o| o.status == ItemExecutionStatus::Uncertain)
+                .count(),
+            if dispatched { 1 } else { 0 }
+        );
+        assert_eq!(
+            result
+                .failures
+                .iter()
+                .filter(|f| f.message.to_lowercase().contains("no delete request"))
+                .count(),
+            if dispatched { 34 } else { 35 }
+        );
+    }
+}
+
+#[test]
+fn failed_durable_receipt_stops_the_next_delete_in_the_same_read_batch() {
+    struct Reject;
+    impl ProgressSink for Reject {
+        fn emit(&self, _: ProgressEvent) {}
+        fn cleanup_item_finished(&self, _: &TaskRequest, _: &ItemExecution) -> PluginResult<()> {
+            Err(PluginError::new("test-journal", "fixture"))
+        }
+    }
+    let engine = Engine::new();
+    let scanned = scan(&engine);
+    let result = DockerHandler(DockerKind::BuildCache)
+        .clean_with(
+            &DockerKind::BuildCache.task(),
+            &scanned.items,
+            &Reject,
+            &OperationContext::default(),
+            &engine,
+        )
+        .unwrap();
+    assert_eq!(result.succeeded, 1);
+    assert_eq!(result.outcomes[1].status, ItemExecutionStatus::NotAttempted);
+    assert_eq!(engine.objects.borrow().len(), 1);
 }

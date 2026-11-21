@@ -156,3 +156,28 @@ fn selected_reparse_leaf_is_removed_without_following_its_target() {
     assert!(fs::symlink_metadata(link).is_err());
     assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside");
 }
+
+#[test]
+fn confirmed_readonly_file_is_removed_without_changing_another_links_attributes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pack.idx");
+    let other = dir.path().join("keep.idx");
+    fs::write(&file, b"fixture").unwrap();
+    fs::hard_link(&file, &other).unwrap();
+    let original = fs::metadata(&file).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&file, readonly).unwrap();
+    let result = remove(
+        dir.path(),
+        Path::new("pack.idx"),
+        &read_identity(&file).unwrap(),
+        &|_| false,
+    );
+    let kept_readonly = fs::metadata(&other).unwrap().permissions().readonly();
+    fs::set_permissions(&other, original).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(!file.exists());
+    assert!(kept_readonly);
+    assert_eq!(fs::read(other).unwrap(), b"fixture");
+}

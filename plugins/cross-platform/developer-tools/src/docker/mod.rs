@@ -1,5 +1,5 @@
 //! Local Docker lifecycle operations; never raw deletion of engine storage.
-mod cache_order;
+mod cache_clean;
 mod cli;
 mod inventory;
 mod measurement;
@@ -307,14 +307,14 @@ impl DockerHandler {
         runner: &dyn Runner,
     ) -> PluginResult<HandlerCleanResult> {
         self.validate(task)?;
+        if self.0 == DockerKind::BuildCache {
+            return cache_clean::clean(task, items, progress, context, runner);
+        }
         let mut result = HandlerCleanResult {
             unknown_reclaimed_items: Some(0),
             ..Default::default()
         };
-        for (index, item) in cache_order::selected(self.0, items, runner, context)
-            .into_iter()
-            .enumerate()
-        {
+        for (index, item) in items.iter().enumerate() {
             progress.emit(ProgressEvent {
                 phase: ProgressPhase::Clean,
                 module_id: Some(task.module_id.clone()),

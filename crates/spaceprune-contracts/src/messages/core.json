@@ -2191,6 +2191,34 @@
     "The Docker endpoint or Engine identity changed; scan again before cleanup.",
     "Docker 端点或 Engine 身份已改变，请重新扫描后再清理。"
   ],
+  "docker.cache_batch": [
+    "Checking and removing {count} selected build cache records",
+    "正在核对并清理本批 {count} 条已选构建缓存"
+  ],
+  "docker.cache_referenced": [
+    "Retained because another build cache record still references this layer. Rescan after the dependent build caches have been released.",
+    "其他构建缓存仍引用此层，已保留。依赖它的缓存释放后可重新扫描。"
+  ],
+  "docker.cache_in_use": [
+    "Docker reports this cache is no longer reclaimable. Rescan after the build finishes.",
+    "Docker 报告这条缓存当前不可回收，已保留。构建结束后可重新扫描。"
+  ],
+  "docker.cache_retained": [
+    "Docker finished the request, but this cache record is still present. Rescan to review its current state.",
+    "Docker 已返回，但复查时该缓存仍存在。请重新扫描查看当前状态。"
+  ],
+  "docker.cache_pre_timeout": [
+    "The Docker preflight timed out. No delete request was sent for this item.",
+    "清理前查询 Docker 超时，此项尚未发送删除请求。"
+  ],
+  "docker.cache_post_timeout": [
+    "Docker timed out after the delete request was sent. The result is unconfirmed; rescan before retrying.",
+    "删除请求已发出，但 Docker 响应或结果复查超时。请重新扫描确认此项是否仍在。"
+  ],
+  "docker.cache_stopped": [
+    "No delete request was sent for this item because the preceding batch could not be verified. Rescan before continuing.",
+    "上一批的结果未能确认，此项未发送删除请求。请重新扫描后继续。"
+  ],
   "docker.object_changed": [
     "The Docker object is no longer eligible or was not removed; scan again.",
     "Docker 对象已不符合清理条件或未被删除，请重新扫描。"

@@ -105,7 +105,7 @@ fn byte_size(file: &File) -> io::Result<u64> {
     u64::try_from(value.EndOfFile).map_err(io::Error::other)
 }
 
-fn delete(file: &File) -> io::Result<()> {
+fn delete(file: &File, attributes: u32) -> io::Result<()> {
     let value = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: This operation marks this exact opened object for deletion; it never re-resolves a
     // pathname. The handle remains owned here and closes before completion is reported.
@@ -118,7 +118,39 @@ fn delete(file: &File) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let regular_readonly = attributes
+            & (FILE_ATTRIBUTE_READONLY
+                | FILE_ATTRIBUTE_DIRECTORY
+                | FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_SYSTEM)
+            == FILE_ATTRIBUTE_READONLY;
+        if error.raw_os_error() == Some(5) && regular_readonly {
+            // Use the already authorized DELETE handle. Do not change attributes (including
+            // other hard links), ACLs, delete sharing or the identity bound to this handle.
+            let disposition = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_FLAG_DELETE
+                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            };
+            // SAFETY: The structure matches the information class and the handle remains live.
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfoEx,
+                    (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+                    size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+                )
+            } != 0
+            {
+                return Ok(());
+            }
+            let extended = io::Error::last_os_error();
+            // On an older filesystem the original access failure is more useful than invalid class.
+            if !matches!(extended.raw_os_error(), Some(1 | 50 | 87)) {
+                return Err(extended);
+            }
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -266,7 +298,7 @@ fn remove_entry(
         byte_size(&file)?
     };
     context.check()?;
-    match delete(&file) {
+    match delete(&file, flags) {
         Ok(()) => {
             drop(file);
             result.removed_entries += 1;

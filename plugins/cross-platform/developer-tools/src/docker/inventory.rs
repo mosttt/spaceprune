@@ -9,7 +9,6 @@ pub(super) struct Object {
     pub bytes: Option<u64>,
     pub reclaimable_bytes: Option<u64>,
     pub timestamp: Option<u64>,
-    pub parents: Vec<String>,
 }
 pub(super) fn valid_id(kind: DockerKind, id: &str) -> bool {
     match kind {
@@ -131,20 +130,6 @@ pub(super) fn list_measured(
                         None => None,
                     },
                     timestamp,
-                    parents: match row.get("Parents") {
-                        None | Some(Value::Null) => Vec::new(),
-                        Some(Value::Array(parents)) => parents
-                            .iter()
-                            .map(|parent| {
-                                parent
-                                    .as_str()
-                                    .filter(|id| valid_id(kind, id))
-                                    .map(str::to_owned)
-                                    .ok_or_else(invalid)
-                            })
-                            .collect::<PluginResult<_>>()?,
-                        _ => return Err(invalid()),
-                    },
                 });
             }
         }
@@ -231,7 +216,6 @@ pub(super) fn list_measured(
                     bytes: row["Size"].as_u64(),
                     reclaimable_bytes: sizes.get(id).copied(),
                     timestamp: measurement::timestamp(row.get("CreatedAt")),
-                    parents: Vec::new(),
                 });
             }
         }
@@ -290,7 +274,6 @@ pub(super) fn list_measured(
                     } else {
                         measurement::timestamp(row.get("FinishedAt"))
                     },
-                    parents: Vec::new(),
                 });
             }
         }

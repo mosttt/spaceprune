@@ -34,6 +34,8 @@ Image sizes and container writable-layer sizes use Docker integer-byte fields. R
 
 API consumers can use `probe_system_capabilities` for available capabilities and installed-interface diagnostics. Entries with an `issue` cannot issue cleanup sources. Existing `discover_system_capabilities` still returns only available tasks. App inventory displays diagnostics without executable tasks; inspecting a known failure returns the diagnosis without enumerating objects or creating Recipe sources.
 
+Build cache shares the interface probe and groups read-only checks for up to 32 confirmed IDs. Unreferenced cache entries run before their parents. Entries still referenced by other records are retained with a reason. Each delete targets one exact ID and its receipt precedes the next delete. A timeout before dispatch is reported separately from an unverified outcome after dispatch. Failure to verify stops further mutations.
+
 ## Size and age conditions
 
 Docker reports are read through native structured CLI interfaces. Rounded sizes such as `1.5GB` are retained as content estimates, not promises of freed host/VM space. `recommend.older-than` and `recommend.min-size` use the same condition format as filesystem tasks; both must match when both are present. Build cache uses absolute last-use timestamps from Engine disk usage, falling back to creation only for never-used records. Images use creation time; containers use their last stop, or creation if never run. Missing required timestamps/sizes do not match. Tagged images and stopped containers remain manual selections. Relative age descriptions are never treated as exact timestamps. Cancellation and timeout are separate from missing Docker or Engine access errors.

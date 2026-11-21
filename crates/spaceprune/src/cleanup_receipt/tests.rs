@@ -98,3 +98,26 @@ fn file_usage_survives_receipts_but_is_not_an_authorization_outcome() {
             .is_none()
     );
 }
+
+#[test]
+fn access_denied_keeps_observed_child_and_process_without_claiming_a_sharing_violation() {
+    let (mut report, plan) = fixture();
+    let failure = &mut report.groups[0].result.as_mut().unwrap().failures[0];
+    failure.io_failure = Some(crate::api::IoFailure {
+        kind: crate::api::IoFailureKind::AccessDenied,
+        os_code: Some(5),
+    });
+    failure.file_usage = Some(crate::api::FileUsage {
+        path: "cache/loaded.node".into(),
+        processes: vec![crate::api::BlockingProcess {
+            pid: 42,
+            name: "Fixture".into(),
+        }],
+    });
+    let items = unfinished_cleanup_items(&report, Some(&plan));
+    assert!(!items[0].in_use);
+    assert_eq!(
+        items[0].file_usage.as_ref().unwrap().path,
+        "cache/loaded.node"
+    );
+}

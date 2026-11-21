@@ -121,7 +121,10 @@ pub fn file_usage(error: &io::Error) -> Option<spaceprune_contracts::access::Fil
 #[cfg(windows)]
 pub(crate) fn with_file_usage(error: io::Error, path: &std::path::Path) -> io::Error {
     let failure = classify(&error);
-    if failure.kind != IoFailureKind::SharingViolation {
+    if !matches!(
+        failure.kind,
+        IoFailureKind::SharingViolation | IoFailureKind::AccessDenied
+    ) {
         return error;
     }
     io::Error::new(

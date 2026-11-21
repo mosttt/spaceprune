@@ -190,6 +190,19 @@ mod tests {
                 .any(|process| process.pid == child.0.id() && !process.name.is_empty()),
             "{usage:?}"
         );
+        // Windows may report access denied for a loaded module instead of a sharing violation.
+        let denied = crate::error::with_file_usage(std::io::Error::from_raw_os_error(5), &locked);
+        assert_eq!(
+            crate::error::classify(&denied).kind,
+            crate::IoFailureKind::AccessDenied
+        );
+        assert!(
+            crate::error::file_usage(&denied)
+                .unwrap()
+                .processes
+                .iter()
+                .any(|p| p.pid == child.0.id())
+        );
         assert!(child.0.try_wait().unwrap().is_none());
         assert_eq!(std::fs::read(&locked).unwrap(), b"keep");
         child.0.stdin.take().unwrap().write_all(b"done\n").unwrap();
