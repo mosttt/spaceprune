@@ -519,7 +519,7 @@ fn native_unique_layers_are_used_without_substituting_full_image_size() {
 }
 
 #[test]
-fn only_explicitly_unshared_build_cache_has_a_reclaimable_estimate() {
+fn shared_build_cache_counts_no_exclusive_layer_bytes() {
     struct Cache(Option<bool>);
     impl Runner for Cache {
         fn run(
@@ -541,7 +541,7 @@ fn only_explicitly_unshared_build_cache_has_a_reclaimable_estimate() {
     };
     for (shared, expected) in [
         (Some(false), Some(12_000_000)),
-        (Some(true), None),
+        (Some(true), Some(0)),
         (None, None),
     ] {
         let result = inventory::list(

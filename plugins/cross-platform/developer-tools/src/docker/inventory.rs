@@ -33,6 +33,16 @@ fn rows(value: &str) -> PluginResult<Vec<Value>> {
         .collect()
 }
 
+fn shared_flag(value: &Value) -> Option<bool> {
+    value.as_bool().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn image_unique_size(row: &Value) -> Option<u64> {
+    measurement::bytes(&row["UniqueSize"]).or_else(|| {
+        measurement::bytes(&row["Size"])?.checked_sub(measurement::bytes(&row["SharedSize"])?)
+    })
+}
+
 pub(super) fn list(
     kind: DockerKind,
     binding: &Binding,
@@ -55,7 +65,7 @@ pub(super) fn list_measured(
         DockerKind::BuildCache => {
             // Engine df exposes absolute last-use timestamps; Buildx du renders relative ages.
             // Read only the build-cache section, on the same frozen local Engine endpoint.
-            let dates = include_timestamps
+            let engine_records = include_timestamps
                 .then(|| {
                     run(&[
                         "system",
@@ -92,9 +102,12 @@ pub(super) fn list_measured(
                     .and_then(Value::as_str)
                     .ok_or_else(invalid)?
                     .to_owned();
-                let bytes = row.get("Size").and_then(measurement::bytes);
-                let timestamp = dates
-                    .get(&id)
+                let record = engine_records.get(&id);
+                let bytes = measurement::bytes(&row["Size"])
+                    .or_else(|| record.and_then(|value| measurement::bytes(&value["Size"])));
+                let shared = shared_flag(&row["Shared"])
+                    .or_else(|| record.and_then(|value| shared_flag(&value["Shared"])));
+                let timestamp = record
                     .and_then(|row| measurement::timestamp(row.get("LastUsedAt")))
                     .or_else(|| measurement::timestamp(row.get("LastUsedAt")))
                     .or_else(|| {
@@ -110,9 +123,13 @@ pub(super) fn list_measured(
                     id: id.clone(),
                     name: format!("{} · {id}", description),
                     bytes,
-                    reclaimable_bytes: (row["Shared"].as_bool() == Some(false))
-                        .then_some(bytes)
-                        .flatten(),
+                    reclaimable_bytes: match shared {
+                        // A shared cache reference retains its image layers after the cache is pruned.
+                        Some(true) => Some(0),
+                        Some(false) => bytes,
+                        None if bytes == Some(0) => Some(0),
+                        None => None,
+                    },
                     timestamp,
                     parents: match row.get("Parents") {
                         None | Some(Value::Null) => Vec::new(),
@@ -154,12 +171,7 @@ pub(super) fn list_measured(
                 .and_then(|output| serde_json::from_str::<Vec<Value>>(&output).ok())
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|row| {
-                    Some((
-                        row["ID"].as_str()?.to_owned(),
-                        measurement::bytes(&row["UniqueSize"])?,
-                    ))
-                })
+                .filter_map(|row| Some((row["ID"].as_str()?.to_owned(), image_unique_size(&row)?)))
                 .collect::<std::collections::BTreeMap<_, _>>();
             context.check().map_err(|_| {
                 PluginError::new("operation-stopped", messages::text("docker.cancelled"))
@@ -349,5 +361,27 @@ pub(super) fn exists(
             return Err(invalid());
         }
         Ok(ids.contains(&id))
+    }
+}
+
+#[cfg(test)]
+mod measurements {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn engine_formatted_sharing_and_image_sizes() {
+        assert_eq!(shared_flag(&json!("false")), Some(false));
+        assert_eq!(shared_flag(&json!("true")), Some(true));
+        assert_eq!(shared_flag(&json!("N/A")), None);
+        assert_eq!(
+            image_unique_size(&json!({"Size":"5GB", "SharedSize":"2GB"})),
+            Some(3_000_000_000)
+        );
+        assert_eq!(
+            image_unique_size(&json!({"Size":"1GB", "SharedSize":"2GB"})),
+            None
+        );
+        assert_eq!(image_unique_size(&json!({"Size":"5GB"})), None);
     }
 }
