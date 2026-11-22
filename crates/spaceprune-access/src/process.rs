@@ -252,7 +252,6 @@ pub fn capture(command: Command, operation: &OperationContext) -> io::Result<Out
 
 /// Send a bounded frame and hold stdin open until completion or cancellation.
 /// Helpers can observe EOF even when the caller cannot signal an elevated child.
-#[cfg(unix)]
 pub fn capture_with_open_stdin(
     command: Command,
     input: &[u8],
@@ -283,6 +282,17 @@ fn capture_open_input(
     if let Some(bytes) = input {
         write_pipe(input_pipe.as_mut().expect("piped stdin"), bytes, operation)?;
     }
+    // Anonymous pipes on Windows do not support the Unix nonblocking writer.
+    // Keep a successfully written pipe open in the thread result. If the child
+    // stops reading, cancellation of its process tree also unblocks the writer.
+    #[cfg(not(unix))]
+    let input_writer = input_pipe.zip(input).map(|(mut pipe, frame)| {
+        let frame = frame.to_owned();
+        thread::spawn(move || {
+            std::io::Write::write_all(&mut pipe, &frame)?;
+            Ok::<_, io::Error>(pipe)
+        })
+    });
     let stdout = tree.child_mut().stdout.take().expect("piped stdout");
     let stderr = tree.child_mut().stderr.take().expect("piped stderr");
     let (sender, receiver) = mpsc::sync_channel(8);
@@ -347,12 +357,22 @@ fn capture_open_input(
         }
     })();
     // EOF cancels a privileged worker before waiting for its termination.
+    #[cfg(unix)]
     drop(input_pipe);
     let termination = tree.terminate_and_wait();
     drop(receiver);
     let _ = out_reader.join();
     let _ = err_reader.join();
+    #[cfg(not(unix))]
+    let written = input_writer.map(|writer| {
+        writer
+            .join()
+            .map_err(|_| io::Error::other("process input writer stopped"))?
+            .map(drop)
+    });
     result?;
+    #[cfg(not(unix))]
+    written.transpose()?;
     let status = termination?;
     let [stdout, stderr] = captured;
     Ok(Output {

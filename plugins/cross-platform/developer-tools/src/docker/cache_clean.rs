@@ -150,8 +150,12 @@ impl Batch<'_> {
     }
     fn run(&mut self, binding: &Binding, runner: &dyn Runner) -> PluginResult<()> {
         cli::interface(KIND, binding, runner, self.context)?;
+        let mut next_inventory = None;
         while !self.pending.is_empty() && !self.context.is_stopped() {
-            let mut before = Inventory::read(binding, runner, self.context)?;
+            let mut before = match next_inventory.take() {
+                Some(full) => full,
+                None => Inventory::read(binding, runner, self.context)?,
+            };
             let mut ready = Vec::new();
             for id in self.pending.iter().copied().collect::<Vec<_>>() {
                 match before.records.get(id) {
@@ -189,17 +193,22 @@ impl Batch<'_> {
             self.context.check().map_err(|_| invalid())?;
             // Verify this builder actually recognizes the exact set filter before relying on
             // an empty filtered result as proof of absence. Keep that filter stable for the round.
-            let filtered = Inventory::query(binding, runner, self.context, &ready)?;
-            let scope = if filtered.records.len() == ready.len()
-                && ready.iter().all(|id| filtered.records.contains_key(*id))
-            {
-                before = filtered;
-                ready.as_slice()
-            } else {
-                before = Inventory::read(binding, runner, self.context)?;
-                &[]
-            };
-            for &id in &ready {
+            let mut full = true;
+            let mut scope: &[&str] = &[];
+            if ready.len() > 1 && before.records.len() > MAX_IDS {
+                let filtered = Inventory::query(binding, runner, self.context, &ready)?;
+                if filtered.records.len() == ready.len()
+                    && ready.iter().all(|id| filtered.records.contains_key(*id))
+                {
+                    before = filtered;
+                    full = false;
+                    scope = &ready;
+                } else {
+                    before = Inventory::read(binding, runner, self.context)?;
+                }
+            }
+            let more_rounds = self.pending.len() > ready.len();
+            for (index, &id) in ready.iter().enumerate() {
                 if self.context.is_stopped() {
                     break;
                 }
@@ -220,6 +229,12 @@ impl Batch<'_> {
                 check_binding(binding, runner, self.context)?;
                 self.context.check().map_err(|_| invalid())?;
                 let args = inventory::remove_args(KIND, id);
+                // At a round boundary this same read also discovers newly eligible parents.
+                let post_scope = if more_rounds && index + 1 == ready.len() {
+                    &[]
+                } else {
+                    scope
+                };
                 let after = runner
                     .run(
                         Some(&binding.endpoint),
@@ -227,16 +242,21 @@ impl Batch<'_> {
                         self.context,
                     )
                     // One read confirms this operation and refreshes the remaining candidate IDs.
-                    .and_then(|_| Inventory::query(binding, runner, self.context, scope));
+                    .and_then(|_| Inventory::query(binding, runner, self.context, post_scope));
                 match after {
                     Ok(view) => {
                         before = view;
+                        full = post_scope.is_empty();
                         if before.records.contains_key(id) {
                             // A filtered view need not contain this record's dependents.
-                            let reason = Inventory::read(binding, runner, self.context)
-                                .ok()
-                                .filter(|all| all.records.contains_key(id))
-                                .map_or("docker.cache_retained", |all| all.retained(id));
+                            let reason = if full {
+                                before.retained(id)
+                            } else {
+                                Inventory::read(binding, runner, self.context)
+                                    .ok()
+                                    .filter(|all| all.records.contains_key(id))
+                                    .map_or("docker.cache_retained", |all| all.retained(id))
+                            };
                             self.record(
                                 id,
                                 ItemExecutionStatus::Uncertain,
@@ -261,6 +281,9 @@ impl Batch<'_> {
                     }
                 }
                 self.tick(id.into());
+            }
+            if full {
+                next_inventory = Some(before);
             }
         }
         Ok(())

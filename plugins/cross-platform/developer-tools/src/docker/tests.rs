@@ -615,7 +615,7 @@ fn cache_rounds_bound_native_calls_and_exclude_unselected_ids() {
             .iter()
             .filter(|args| args.get(1).is_some_and(|a| a == "du") && args.len() == 6)
             .count(),
-        3
+        4 // initial inventory, two round-boundary checks, final single-record check
     );
     assert_eq!(
         calls
@@ -624,6 +624,101 @@ fn cache_rounds_bound_native_calls_and_exclude_unselected_ids() {
             .count(),
         2
     );
+}
+
+#[test]
+fn a_dependency_chain_reuses_its_full_postcheck_for_the_next_parent() {
+    let engine = Engine::new();
+    let ids: Vec<_> = (0..32).map(|i| format!("layer{i}")).collect();
+    *engine.objects.borrow_mut() = ids.clone();
+    for pair in ids.windows(2) {
+        engine
+            .parents
+            .borrow_mut()
+            .insert(pair[1].clone(), vec![pair[0].clone()]);
+    }
+    let selected = scan(&engine);
+    engine.calls.borrow_mut().clear();
+    let result = DockerHandler(DockerKind::BuildCache)
+        .clean_with(
+            &DockerKind::BuildCache.task(),
+            &selected.items,
+            &NullProgress,
+            &OperationContext::default(),
+            &engine,
+        )
+        .unwrap();
+    assert_eq!(result.succeeded, ids.len());
+    assert!(
+        result
+            .outcomes
+            .iter()
+            .map(|o| &o.item_id)
+            .eq(ids.iter().rev())
+    );
+    assert_eq!(
+        engine
+            .calls
+            .borrow()
+            .iter()
+            .filter(|args| args.get(1).is_some_and(|a| a == "du")
+                && !args.iter().any(|a| a == "--help"))
+            .count(),
+        ids.len() + 1
+    );
+}
+
+#[test]
+fn identity_change_after_dispatch_marks_only_that_id_uncertain_and_never_retries() {
+    struct Switch<'a>(&'a Engine, Cell<bool>);
+    impl Runner for Switch<'_> {
+        fn fast_engine_id(
+            &self,
+            endpoint: &str,
+            _: &OperationContext,
+        ) -> PluginResult<Option<String>> {
+            assert_eq!(endpoint, self.0.endpoint);
+            Ok(Some(if self.1.get() {
+                "changed-engine".into()
+            } else {
+                self.0.identity.borrow().clone()
+            }))
+        }
+        fn run(
+            &self,
+            endpoint: Option<&str>,
+            args: &[&str],
+            context: &OperationContext,
+        ) -> PluginResult<String> {
+            assert_ne!(args[0], "info");
+            let output = self.0.run(endpoint, args, context)?;
+            if args.starts_with(&["buildx", "prune"]) && !args.contains(&"--help") {
+                self.1.set(true);
+            }
+            Ok(output)
+        }
+    }
+    let engine = Engine::new();
+    let selected = scan(&engine);
+    let result = DockerHandler(DockerKind::BuildCache)
+        .clean_with(
+            &DockerKind::BuildCache.task(),
+            &selected.items,
+            &NullProgress,
+            &OperationContext::default(),
+            &Switch(&engine, Cell::new(false)),
+        )
+        .unwrap();
+    assert_eq!(
+        result
+            .outcomes
+            .iter()
+            .filter(|o| o.status == ItemExecutionStatus::Uncertain)
+            .count(),
+        1
+    );
+    assert_eq!(result.succeeded, 0);
+    assert_eq!(engine.objects.borrow().len(), 1);
 }
 
 #[test]

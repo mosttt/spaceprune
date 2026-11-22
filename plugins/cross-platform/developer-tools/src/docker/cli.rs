@@ -3,6 +3,9 @@ use super::*;
 use std::process::Command;
 
 pub(super) trait Runner {
+    fn fast_engine_id(&self, _: &str, _: &OperationContext) -> PluginResult<Option<String>> {
+        Ok(None)
+    }
     fn run(
         &self,
         endpoint: Option<&str>,
@@ -12,7 +15,54 @@ pub(super) trait Runner {
 }
 
 pub(super) struct Native;
+fn pinned_command(endpoint: Option<&str>) -> PluginResult<Command> {
+    let mut command =
+        super::super::discovery::native_system_command("docker").map_err(command_error)?;
+    command.env("LC_ALL", "C");
+    if let Some(endpoint) = endpoint {
+        // Context and custom builder environment must not override the frozen engine.
+        for name in [
+            "DOCKER_CONTEXT",
+            "DOCKER_HOST",
+            "DOCKER_TLS",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+            "BUILDX_BUILDER",
+            "BUILDKIT_HOST",
+        ] {
+            command.env_remove(name);
+        }
+        command.args(["--host", endpoint]);
+    }
+    Ok(command)
+}
+
 impl Runner for Native {
+    fn fast_engine_id(
+        &self,
+        endpoint: &str,
+        context: &OperationContext,
+    ) -> PluginResult<Option<String>> {
+        let mut command = pinned_command(Some(endpoint))?;
+        command.args(["system", "dial-stdio"]);
+        // Only this fixed read is sent through the Docker CLI's local transport.
+        // HTTP/1.0 and Connection: close give the reply a bounded, non-streaming lifetime.
+        let output = match spaceprune_access::process::capture_with_open_stdin(
+            command,
+            b"GET /info HTTP/1.0\r\nHost: docker\r\nConnection: close\r\n\r\n",
+            &context.child(std::time::Duration::from_secs(120)),
+        ) {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(None),
+            Err(error) => return Err(command_error(error)),
+        };
+        Ok(output
+            .status
+            .success()
+            .then(|| info_reply_id(&output.stdout))
+            .flatten())
+    }
+
     fn run(
         &self,
         endpoint: Option<&str>,
@@ -20,24 +70,7 @@ impl Runner for Native {
         context: &OperationContext,
     ) -> PluginResult<String> {
         context.check().map_err(command_error)?;
-        let mut command: Command =
-            super::super::discovery::native_system_command("docker").map_err(command_error)?;
-        command.env("LC_ALL", "C");
-        if let Some(endpoint) = endpoint {
-            // Context and custom builder environment must not override the frozen engine.
-            for name in [
-                "DOCKER_CONTEXT",
-                "DOCKER_HOST",
-                "DOCKER_TLS",
-                "DOCKER_TLS_VERIFY",
-                "DOCKER_CERT_PATH",
-                "BUILDX_BUILDER",
-                "BUILDKIT_HOST",
-            ] {
-                command.env_remove(name);
-            }
-            command.args(["--host", endpoint]);
-        }
+        let mut command = pinned_command(endpoint)?;
         command.args(args);
         let output = spaceprune_access::process::capture(
             command,
@@ -121,6 +154,32 @@ pub(super) fn probe(runner: &dyn Runner, context: &OperationContext) -> PluginRe
     Ok(Binding { endpoint, engine })
 }
 
+fn info_reply_id(reply: &[u8]) -> Option<String> {
+    let split = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let mut headers = std::str::from_utf8(&reply[..split]).ok()?.split("\r\n");
+    let mut status = headers.next()?.split_ascii_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
+        return None;
+    }
+    let body = &reply[split + 4..];
+    for line in headers {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || (name.eq_ignore_ascii_case("content-length")
+                && value.trim().parse::<usize>().ok()? != body.len())
+        {
+            return None;
+        }
+    }
+    #[derive(Deserialize)]
+    struct Identity {
+        #[serde(rename = "ID")]
+        id: String,
+    }
+    let id = serde_json::from_slice::<Identity>(body).ok()?.id;
+    (!id.is_empty()).then_some(id)
+}
+
 pub(super) fn engine_id(
     runner: &dyn Runner,
     endpoint: &str,
@@ -128,6 +187,9 @@ pub(super) fn engine_id(
 ) -> PluginResult<String> {
     if !local_endpoint(endpoint) {
         return Err(invalid());
+    }
+    if let Some(id) = runner.fast_engine_id(endpoint, context)? {
+        return Ok(id);
     }
     let value: String = serde_json::from_str(&runner.run(
         Some(endpoint),
@@ -207,6 +269,66 @@ pub(super) fn interface(
 #[cfg(test)]
 mod error_tests {
     use super::*;
+    #[test]
+    #[ignore = "Read-only comparison requiring a running local Docker engine"]
+    fn native_identity_probe_matches_the_cli_on_a_live_engine() {
+        let ctx = OperationContext::default();
+        let binding = probe(&Native, &ctx).unwrap();
+        let mut fast = Vec::new();
+        let mut cli = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            assert_eq!(
+                Native
+                    .fast_engine_id(&binding.endpoint, &ctx)
+                    .unwrap()
+                    .as_deref(),
+                Some(binding.engine.as_str())
+            );
+            fast.push(start.elapsed().as_millis());
+            let start = std::time::Instant::now();
+            let raw = Native
+                .run(
+                    Some(&binding.endpoint),
+                    &["info", "--format", "{{json .ID}}"],
+                    &ctx,
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<String>(&raw).unwrap(),
+                binding.engine
+            );
+            cli.push(start.elapsed().as_millis());
+        }
+        fast.sort_unstable();
+        cli.sort_unstable();
+        eprintln!(
+            "Read-only Engine identity, median of 5: {} ms (API), {} ms (docker info)",
+            fast[2], cli[2]
+        );
+    }
+    #[test]
+    fn only_a_complete_successful_engine_info_reply_can_supply_identity() {
+        let body = r#"{"ID":"test-engine","Other":"ignored"}"#;
+        let reply = |status: &str, headers: &str, data: &str| {
+            format!("HTTP/1.0 {status}\r\n{headers}\r\n\r\n{data}")
+        };
+        let valid = reply("200 OK", &format!("content-length: {}", body.len()), body);
+        assert_eq!(
+            info_reply_id(valid.as_bytes()).as_deref(),
+            Some("test-engine")
+        );
+        for bad in [
+            reply("500 Error", "X-Test: true", body),
+            reply("200 OK", "Content-Length: 1", body),
+            reply("200 OK", "Transfer-Encoding: chunked", body),
+            reply("200 OK", "X-Test: true", r#"{"ID":""}"#),
+            reply("200 OK", "X-Test: true", r#"{"ID":1}"#),
+            valid.trim_end_matches('}').to_owned(),
+        ] {
+            assert!(info_reply_id(bad.as_bytes()).is_none());
+        }
+    }
     #[test]
     fn interruption_and_timeout_do_not_claim_docker_is_missing() {
         for (kind, expected) in [

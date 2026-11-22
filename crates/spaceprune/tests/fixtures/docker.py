@@ -18,7 +18,14 @@ if args[:2] == ["context", "inspect"]:
     sys.exit(0)
 assert args[:2] == ["--host", "unix:///fixture/docker.sock"], args
 args = args[2:]
-if args[0] == "info":
+if args == ["system", "dial-stdio"]:
+    request = b"GET /info HTTP/1.0\r\nHost: docker\r\nConnection: close\r\n\r\n"
+    assert sys.stdin.buffer.read(len(request)) == request
+    if state.get("info_error"):
+        sys.exit(1)
+    body = json.dumps({"ID": state["engine"]}).encode()
+    sys.stdout.buffer.write(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+elif args[0] == "info":
     if state.get("info_error"):
         sys.stderr.write(state["info_error"])
         sys.exit(1)

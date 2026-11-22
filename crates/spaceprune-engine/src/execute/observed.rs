@@ -116,11 +116,20 @@ impl<'a> ObservedProgress<'a> {
                     .map(|outcome| (item.id.as_str(), outcome))
             })
             .collect();
-        let final_outcome = |id: &str| {
-            result
-                .as_ref()
-                .and_then(|result| result.outcomes.iter().find(|outcome| outcome.item_id == id))
-        };
+        if outcomes.is_empty() && error.is_none() {
+            return;
+        }
+        // A large group can have tens of thousands of receipts. Preserve first-match
+        // semantics without scanning the entire final report for each observed ID.
+        let mut final_by_id = std::collections::HashMap::new();
+        if let Some(report) = result.as_ref() {
+            for outcome in &report.outcomes {
+                final_by_id
+                    .entry(outcome.item_id.as_str())
+                    .or_insert(outcome);
+            }
+        }
+        let final_outcome = |id: &str| final_by_id.get(id).copied();
         if error.is_none()
             && !outcomes.iter().any(|(id, observed)| {
                 final_outcome(id)

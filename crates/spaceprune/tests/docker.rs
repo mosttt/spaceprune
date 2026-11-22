@@ -48,11 +48,10 @@ fn docker_lifecycle_uses_available_native_interfaces_and_exact_confirmed_objects
     }));
     // Discovery probes interfaces but never enumerates cache/image/container contents.
     let calls = fs::read_to_string(root.join("commands.jsonl")).unwrap();
-    assert!(
-        calls.lines().all(|line| line.contains("context")
-            || line.contains("info")
-            || line.contains("--help"))
-    );
+    assert!(calls.lines().all(|line| line.contains("context")
+        || line.contains("info")
+        || line.contains("dial-stdio")
+        || line.contains("--help")));
     let mut recipe =
         "schema-version=2\nname='Docker fixture'\n[modules.docker]\nname='Docker'\n".to_owned();
     for task in &tasks {
@@ -161,7 +160,9 @@ fn docker_lifecycle_uses_available_native_interfaces_and_exact_confirmed_objects
         assert!(
             after[before.len()..]
                 .lines()
-                .all(|line| line.contains("context") || line.contains("info"))
+                .all(|line| line.contains("context")
+                    || line.contains("info")
+                    || line.contains("dial-stdio"))
         );
     }
     let mut missing_buildx = state.clone();
