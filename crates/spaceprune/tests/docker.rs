@@ -40,6 +40,7 @@ fn docker_lifecycle_uses_available_native_interfaces_and_exact_confirmed_objects
         return;
     };
     set_plugin_enabled("builtin.system-linux", false).unwrap();
+    set_plugin_enabled("builtin.memory", false).unwrap();
     let tasks = discover_system_capabilities(&OperationContext::default()).unwrap();
     assert_eq!(tasks.len(), 4);
     assert!(tasks.iter().all(|task| {
