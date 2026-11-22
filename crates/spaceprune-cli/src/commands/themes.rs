@@ -55,6 +55,17 @@ pub(crate) fn run_theme_command(
             if parsed.output == OutputMode::Json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else {
+                let status_width = [
+                    crate::i18n::text("commands.status_header"),
+                    crate::i18n::text("commands.active"),
+                    crate::i18n::text("commands.available"),
+                ]
+                .into_iter()
+                .map(UnicodeWidthStr::width)
+                .fold(9, usize::max);
+                let preview_header = crate::i18n::text("commands.preview_header");
+                let preview_width = preview_header.width().max("●●●".width());
+                let preview_pad = " ".repeat(preview_width.saturating_sub("●●●".width()));
                 let id_width = entries
                     .iter()
                     .map(|entry| entry.id.width())
@@ -62,10 +73,10 @@ pub(crate) fn run_theme_command(
                 println!(
                     "{}  {}  {}  {}",
                     active_theme.stdout(
-                        format!("{:<9}", crate::i18n::text("commands.status_header")),
+                        pad_cell(crate::i18n::text("commands.status_header"), status_width),
                         Tone::Accent
                     ),
-                    active_theme.stdout(crate::i18n::text("commands.preview_header"), Tone::Accent),
+                    active_theme.stdout(pad_cell(preview_header, preview_width), Tone::Accent),
                     active_theme.stdout(pad_cell("ID", id_width), Tone::Accent),
                     active_theme.stdout(crate::i18n::text("commands.name_header"), Tone::Accent)
                 );
@@ -77,11 +88,12 @@ pub(crate) fn run_theme_command(
                         (crate::i18n::text("commands.available"), Tone::Muted)
                     };
                     println!(
-                        "{}  {}{}{}      {}  {}",
-                        active_theme.stdout(format!("{status:<9}"), tone),
+                        "{}  {}{}{}{}  {}  {}",
+                        active_theme.stdout(pad_cell(status, status_width), tone),
                         theme.stdout("●", Tone::Accent),
                         theme.stdout("●", Tone::Secondary),
                         theme.stdout("●", Tone::Success),
+                        preview_pad,
                         theme.stdout(pad_cell(entry.id, id_width), Tone::Secondary),
                         theme.display_name()
                     );
@@ -97,24 +109,13 @@ pub(crate) fn run_theme_command(
                 }
                 ThemeCommand::Pick => {
                     let Some(theme) = pick_theme(active_theme)? else {
-                        if parsed.output == OutputMode::Json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "theme": active_theme.id(),
-                                    "name": active_theme.name(),
-                                    "cancelled": true,
-                                }))?
-                            );
-                        } else {
-                            println!(
-                                "{}",
-                                active_theme.stdout(
-                                    crate::i18n::text("commands.theme_unchanged"),
-                                    Tone::Muted
-                                )
-                            );
-                        }
+                        println!(
+                            "{}",
+                            active_theme.stdout(
+                                crate::i18n::text("commands.theme_unchanged"),
+                                Tone::Muted
+                            )
+                        );
                         return Ok(0);
                     };
                     theme

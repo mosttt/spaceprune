@@ -74,6 +74,14 @@ pub(crate) fn run_module_command(
                 )
             );
         } else {
+            let status_width = [
+                crate::i18n::text("commands.status_header"),
+                crate::i18n::text("commands.enabled"),
+                crate::i18n::text("commands.disabled"),
+            ]
+            .into_iter()
+            .map(UnicodeWidthStr::width)
+            .fold(8, usize::max);
             let id_width = entries
                 .iter()
                 .map(|entry| entry.id.width())
@@ -85,7 +93,7 @@ pub(crate) fn run_module_command(
             println!(
                 "{}  {}  {}  {}",
                 theme.stdout(
-                    format!("{:<8}", crate::i18n::text("commands.status_header")),
+                    pad_cell(crate::i18n::text("commands.status_header"), status_width),
                     Tone::Accent
                 ),
                 theme.stdout(pad_cell("ID", id_width), Tone::Accent),
@@ -106,7 +114,7 @@ pub(crate) fn run_module_command(
                 };
                 println!(
                     "{}  {}  {}  {}",
-                    theme.stdout(format!("{status:<8}"), tone),
+                    theme.stdout(pad_cell(status, status_width), tone),
                     theme.stdout(pad_cell(entry.id, id_width), Tone::Secondary),
                     pad_cell(entry.name, name_width),
                     entry.description

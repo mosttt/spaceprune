@@ -10,7 +10,9 @@ Snapper 逐个快照计量，单项失败不丢弃其他快照已完成的结果
 
 ## 已接入的能力
 
-文件系统插件只处理通用文件规则。Snapper 提供配置级快照规则、保护项与快照计量；Linux 系统插件处理软件包和 systemd 生命周期；开发工具插件负责 Go／Cargo／npm 与 Docker。领域发现、计量和清理后果由插件提供，宿主不按目录名称猜测领域。Go／Cargo／npm 缓存当前仅 Linux；Docker 支持 Linux／Windows／macOS 桌面，不在移动端注册。各原生接口先探测，工具缺失不扫描，工具存在但不可用保留诊断。Docker 不删除卷或运行容器，执行绑定端点、Engine 和精确对象 ID，不能把不再可选误当成已删除，见[Docker 使用](../usage/DOCKER.md)。
+文件系统插件（`builtin.filesystem`）处理通用文件规则；Snapper（`builtin.snapper`）提供配置级快照规则、保护项与快照计量；Linux 系统插件（`builtin.system-linux`）处理软件包和 systemd 生命周期；Windows 系统插件（`builtin.system-windows`）提供当前用户回收站与 DISM 组件存储维护；内存插件（`builtin.memory`）提供独立的手动内存整理；开发工具插件（`builtin.developer-tools`）负责 Go／Cargo／npm 与 Docker；移动端文档插件（`builtin.mobile-documents`）承接宿主注入的文档树访问。领域发现、计量和清理后果由插件提供，宿主不按目录名称猜测领域。Go／Cargo／npm 缓存当前仅 Linux；Docker 支持 Linux／Windows／macOS 桌面，不在移动端注册。各原生接口先探测，工具缺失不扫描，工具存在但不可用保留诊断。Docker 不删除卷或运行容器，执行绑定端点、Engine 和精确对象 ID，不能把不再可选误当成已删除，见[Docker 使用](../usage/DOCKER.md)。
+
+CLI 支持 `NO_COLOR`、CJK 宽字符表格对齐、纯英文 JSON 结构化输出以及四套与上层统一的终端主题（`森林`、`石墨`、`极光`、`星轨`），并已修复选择器保留 ID、会话撤销拒绝记录清理与 Windows 遍历冗余系统调用等问题。
 
 CLI 的方案、语言配置与本机权限服务可供 Core 宿主复用。普通扫描先用当前用户权限；需要时自动准备匹配的随包组件，成功后继续原操作。读取与删除授权分开，连接仅在有效范围内复用；权限失败不能隐藏原因或循环弹窗。Windows 普通 Cargo EXE 不含完整签名组件；受保护清理按[免费本机签名流程](../build/WINDOWS-PACKAGING.md#本机免费开发证书)构建。缺组件时明确报告清理未启动，不冒充已执行但未确认。
 

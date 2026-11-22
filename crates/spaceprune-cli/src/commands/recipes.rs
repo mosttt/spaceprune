@@ -105,6 +105,14 @@ pub(crate) fn run_recipe_command(
                     )
                 );
             } else {
+                let status_width = [
+                    crate::i18n::text("commands.status_header"),
+                    crate::i18n::text("commands.active"),
+                    crate::i18n::text("commands.available"),
+                ]
+                .into_iter()
+                .map(UnicodeWidthStr::width)
+                .fold(9, usize::max);
                 let id_width = entries
                     .iter()
                     .map(|entry| entry.id.width())
@@ -116,7 +124,7 @@ pub(crate) fn run_recipe_command(
                 println!(
                     "{}  {}  {}  {}",
                     theme.stdout(
-                        format!("{:<9}", crate::i18n::text("commands.status_header")),
+                        pad_cell(crate::i18n::text("commands.status_header"), status_width),
                         Tone::Accent
                     ),
                     theme.stdout(pad_cell("ID", id_width), Tone::Accent),
@@ -134,7 +142,7 @@ pub(crate) fn run_recipe_command(
                     };
                     println!(
                         "{}  {}  {}  {}",
-                        theme.stdout(format!("{status:<9}"), tone),
+                        theme.stdout(pad_cell(status, status_width), tone),
                         theme.stdout(pad_cell(entry.id, id_width), Tone::Secondary),
                         pad_cell(entry.name, name_width),
                         theme.stdout(entry.path.display(), Tone::Muted)
@@ -152,23 +160,13 @@ pub(crate) fn run_recipe_command(
                 RecipeCommand::Set(id) => id.clone(),
                 RecipeCommand::Pick => {
                     let Some(id) = pick_recipe(&recipes, active.as_deref(), theme)? else {
-                        if parsed.output == OutputMode::Json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "recipe": active,
-                                    "cancelled": true,
-                                }))?
-                            );
-                        } else {
-                            println!(
-                                "{}",
-                                theme.stdout(
-                                    crate::i18n::text("commands.recipe_unchanged"),
-                                    Tone::Muted
-                                )
-                            );
-                        }
+                        println!(
+                            "{}",
+                            theme.stdout(
+                                crate::i18n::text("commands.recipe_unchanged"),
+                                Tone::Muted
+                            )
+                        );
                         return Ok(0);
                     };
                     id
@@ -178,10 +176,12 @@ pub(crate) fn run_recipe_command(
                 }
             };
             store.save_cli_recipe(Some(&id))?;
-            let recipe = recipes
+            let refreshed = store.recipes()?;
+            let recipe = refreshed
                 .iter()
                 .find(|recipe| recipe.id == id)
-                .expect("ConfigStore only saves discovered recipes");
+                .or_else(|| recipes.iter().find(|recipe| recipe.id == id))
+                .ok_or_else(|| anyhow!("Recipe `{id}` is no longer available"))?;
             if parsed.output == OutputMode::Json {
                 println!(
                     "{}",

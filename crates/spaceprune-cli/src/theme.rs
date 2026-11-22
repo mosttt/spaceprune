@@ -187,7 +187,8 @@ impl Theme {
 
     fn paint(self, value: impl Display, tone: Tone, enabled: bool) -> String {
         let value = crate::progress::display_message(&value.to_string());
-        if !enabled {
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        if !enabled || no_color {
             return value;
         }
         let color = match tone {

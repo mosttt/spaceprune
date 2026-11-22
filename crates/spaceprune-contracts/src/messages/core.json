@@ -25,7 +25,7 @@
   ],
   "engine.invalid_results": [
     "Handler returned an invalid number of cleanup group results",
-    "处理器 返回的清理组结果数量无效"
+    "清理模块返回的结果数量无效"
   ],
   "filesystem.measure_failed": [
     "Could not measure size: {error}",
@@ -35,21 +35,9 @@
     "Could not bind candidate identity: {error}",
     "无法绑定候选项目身份：{error}"
   ],
-  "filesystem.matches_rules": [
-    "Matches the active recommendation rules",
-    "符合当前建议规则"
-  ],
   "filesystem.recommendation_disabled": [
     "Recommended cleanup is disabled by configuration",
     "配置已禁用建议清理"
-  ],
-  "filesystem.recent": [
-    "Recently active",
-    "近期有活动"
-  ],
-  "filesystem.below_size": [
-    "Size is below the recommendation threshold",
-    "大小低于建议阈值"
   ],
   "filesystem.check_root": [
     "Checking directory {p0}",
@@ -141,7 +129,7 @@
   ],
   "engine.handler_id_mismatch": [
     "Handler descriptor ID `{actual}` does not match registered ID `{expected}`",
-    "处理器 描述 ID `{actual}` 与注册 ID `{expected}` 不一致"
+    "清理模块描述 ID `{actual}` 与注册 ID `{expected}` 不一致"
   ],
   "engine.task_serialization": [
     "Could not serialize task `{module}.{task}` configuration: {message}",
@@ -301,7 +289,7 @@
   ],
   "filesystem.invalid_item": [
     "Unavailable item or invalid handler",
-    "项目不可用或 处理器 无效"
+    "项目不可用或清理模块无效"
   ],
   "filesystem.missing_path": [
     "Rescan before cleanup: missing native path",
@@ -426,10 +414,6 @@
   "snapper.remaining_unverified": [
     "; remaining snapshots could not be verified without additional authorization",
     "；没有额外授权，无法确认剩余快照"
-  ],
-  "snapper.measure_logical": [
-    "Measuring logical file sizes for {p0} {config} snapshots; shared data is included",
-    "正在统计 {p0} 个 {config} 快照的文件逻辑大小；包含共享数据"
   ],
   "snapper.measure_snapshot": [
     "Measuring logical file size for {config} snapshot #{number}",
@@ -1055,10 +1039,6 @@
     "Inspecting cache metadata at {path}",
     "正在检查 {path} 的缓存元数据"
   ],
-  "linux.go_identity_unavailable": [
-    "Go cache identity is unavailable: {error}",
-    "Go 缓存身份不可用：{error}"
-  ],
   "linux.measurement_partial": [
     "Cache measurement did not complete; observed at least {bytes} bytes, but the total size is unknown",
     "缓存测量未完成；已观测到至少 {bytes} 字节，但总大小仍未知"
@@ -1083,21 +1063,9 @@
     "A trusted system {program} is required",
     "需要受信任的系统程序 {program}"
   ],
-  "linux.go_root_not_directory": [
-    "Go module cache root is not a directory",
-    "Go 模块缓存根路径不是目录"
-  ],
   "linux.interrupted_contents": [
     "Interrupted execution contents require inspection",
     "需要检查执行中断后遗留的内容"
-  ],
-  "linux.go_root_filesystem": [
-    "Go cache cannot be a filesystem root",
-    "Go 缓存不能是文件系统根目录"
-  ],
-  "linux.go_changed": [
-    "Go cache changed during inspection; scan again",
-    "Go 缓存在检查期间发生变化；请重新扫描"
   ],
   "linux.go_invalid_binding": [
     "Invalid native Go cache binding; scan again",
@@ -1107,29 +1075,9 @@
     "Could not determine Go module cache path",
     "无法确定 Go 模块缓存路径"
   ],
-  "linux.go_selected_no_identity": [
-    "The selected Go cache has no directory identity; scan again",
-    "所选 Go 缓存缺少目录身份；请重新扫描"
-  ],
-  "linux.go_selected_unavailable": [
-    "The selected Go cache action is unavailable",
-    "所选 Go 缓存操作不可用"
-  ],
-  "linux.go_missing_identity": [
-    "Missing Go cache identity; scan again",
-    "缺少 Go 缓存身份；请重新扫描"
-  ],
-  "linux.go_check_identity": [
-    "Checking the confirmed Go cache identity and directory boundaries",
-    "正在检查已确认的 Go 缓存身份和目录边界"
-  ],
   "linux.go_cache_remains": [
     "New or protected contents remain in the captured Go cache; rescan before retrying",
     "已锁定的 Go 缓存仍有新增或受保护内容；重试前请重新扫描"
-  ],
-  "linux.go_unsupported": [
-    "Linux Go cache cleanup is unavailable on this platform",
-    "此平台不支持 Linux Go 缓存清理"
   ],
   "linux.go_invalid_result": [
     "Invalid Go cleanup result count",
@@ -2040,12 +1988,12 @@
     "无法以普通用户权限处理只读 Go 模块；可能需要管理员授权：{error}"
   ],
   "cleanup_access.bundle_missing": [
-    "The application bundle is missing a required native component. Reinstall the complete matching package; source builds should run scripts/run-cli.sh to build CLI and all helpers together.",
-    "应用随包缺少所需原生组件。请重新安装完整的匹配版本；源码运行请使用 scripts/run-cli.sh 同时构建 CLI 和所有 helper。"
+    "The application bundle is missing a required native component. Reinstall the complete matching package, or rebuild the CLI and all helpers together from source.",
+    "应用包缺少所需系统组件，请重新安装完整匹配版本，或从源码一并构建 CLI 与所有辅助组件。"
   ],
   "cleanup_access.bundle_outdated": [
-    "The bundled native component does not support this cleanup. Update the complete application package; source builds should run scripts/run-cli.sh. Retrying authorization cannot update an old bundle.",
-    "应用随包的原生组件不支持本次清理。请更新完整应用包；源码运行请使用 scripts/run-cli.sh。重复授权不能更新旧的随包文件。"
+    "The bundled native component does not support this cleanup. Update the complete application package or rebuild from source; retrying authorization cannot update an older bundle.",
+    "随包提供的系统组件版本过旧，不支持本次清理。请更新完整安装包或重新从源码构建。"
   ],
   "cleanup_access.already_consumed": [
     "This confirmed cleanup selection has already been attempted; rescan before retrying",
@@ -2501,7 +2449,7 @@
   ],
   "memory.recipe_transient": [
     "Release resident memory of the selected application without terminating it. Memory may be loaded again; the observed reduction is not disk space or guaranteed globally freed RAM.",
-    "维护所选应用的驻留内存，不结束进程。内存可能重新载入；观测到的减少量不计入磁盘空间，也不代表系统实际增加同等可用内存。"
+    "释放所选应用的闲置内存，不关闭程序。继续使用时内存可能回升；此数值不计入磁盘空间。"
   ],
   "memory.authorization_required": [
     "Confirm memory maintenance in the foreground to request system authorization.",

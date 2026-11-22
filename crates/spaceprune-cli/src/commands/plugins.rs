@@ -27,11 +27,15 @@ pub(crate) fn run_plugin_command(parsed: &ParsedArgs, theme: Theme) -> Result<u8
             if parsed.output == OutputMode::Json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else {
+                let status_width = entries
+                    .iter()
+                    .map(|entry| plugin_status(entry).0.width())
+                    .fold(11, usize::max);
                 for entry in entries {
                     let (status, tone) = plugin_status(&entry);
                     println!(
                         "{}  {}  {}  {}",
-                        theme.stdout(format!("{status:<11}"), tone),
+                        theme.stdout(pad_cell(status, status_width), tone),
                         theme.stdout(&entry.id, Tone::Accent),
                         entry.version,
                         entry.name
@@ -184,6 +188,8 @@ fn print_plugin_list(entries: &[PluginCatalogEntry], theme: Theme) {
                             "linux" => "Linux",
                             "windows" => "Windows",
                             "macos" => "macOS",
+                            "android" => "Android",
+                            "ios" => "iOS",
                             platform => platform,
                         })
                         .collect::<Vec<_>>()

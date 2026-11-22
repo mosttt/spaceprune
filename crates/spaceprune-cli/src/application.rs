@@ -34,6 +34,7 @@ where
     }
     if let Some(parsed) = cli::authorization_args(&arguments) {
         if parsed.output == cli::OutputMode::Json {
+            crate::i18n::set_language(spaceprune::api::Language::English);
             spaceprune::api::set_display_language("en");
         }
         return exit_code(
@@ -111,6 +112,7 @@ fn run(
         ParseResult::Exit(code) => return Ok(code),
     };
     if bootstrap.output == cli::OutputMode::Json {
+        crate::i18n::set_language(spaceprune::api::Language::English);
         spaceprune::api::set_display_language("en");
     }
     if matches!(&bootstrap.command, CliCommand::Language(_)) {

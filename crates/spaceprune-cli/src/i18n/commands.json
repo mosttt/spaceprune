@@ -194,7 +194,7 @@
   ],
   "commands.help_recipe_usage": [
     "Without an override, the CLI follows the most recently used graphical recipe. Use spaceprune recipe set <recipe-id> to override, or spaceprune recipe follow to resume. --config uses that configuration explicitly.",
-    "CLI 默认跟随 App 最近使用的方案。spaceprune recipe set <recipe-id> 手动覆盖，spaceprune recipe follow 恢复跟随；--config 使用显式指定的配置。"
+    "默认跟随最近使用的图形界面方案。使用 spaceprune recipe set <recipe-id> 手动指定，spaceprune recipe follow 恢复跟随；--config 显式指定配置文件。"
   ],
   "commands.help_recipe_list": [
     "List local cleanup recipes",
@@ -338,7 +338,7 @@
   ],
   "commands.handlers_label": [
     "Handlers:",
-    "处理器："
+    "处理模块："
   ],
   "commands.manifest_label": [
     "Manifest:",
@@ -606,10 +606,10 @@
   ],
   "commands.help_recipe_follow": [
     "Follow the most recently used graphical recipe",
-    "跟随 App 最近使用的方案"
+    "跟随最近使用的图形界面方案"
   ],
   "commands.recipe_following": [
     "Following the most recently used graphical recipe.",
-    "已恢复跟随 App 最近使用的方案。"
+    "已恢复跟随最近使用的图形界面方案。"
   ]
 }

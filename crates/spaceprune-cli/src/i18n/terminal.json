@@ -11,10 +11,6 @@
     "Cleanup plan: {p0} task groups, {p1} items, {p2} estimated reclaimable, {p3} items with unknown size.",
     "清理计划：{p0} 个任务组，{p1} 项，预计可回收 {p2}，{p3} 项大小未知。"
   ],
-  "terminal.permission_failures": [
-    "{permission_failures} items were not confirmed as cleaned because access was denied. Address the cause above, then scan again.{p0}",
-    "有 {permission_failures} 项因访问被拒绝而未确认已清理。请按上方原因处理后重新扫描。{p0}"
-  ],
   "terminal.total_unknown": [
     "{p0} + {unknown_items} unknown",
     "{p0} + {unknown_items} 项未知"
@@ -79,10 +75,6 @@
     "Automation cancelled. Completed effects are retained.",
     "自动化已取消。已完成的清理会保留。"
   ],
-  "terminal.first_permission_errors": [
-    " Showing the first 5 permission errors; --output json preserves every failure.",
-    " 仅显示前 5 条权限错误；--output json 保留全部失败详情。"
-  ],
   "terminal.unknown": [
     "unknown",
     "未知"
@@ -129,7 +121,7 @@
   ],
   "terminal.content_estimate": [
     "Estimate of the content processed.",
-    "已处理内容的估算大小。"
+    "按已处理文件大小估算。"
   ],
   "terminal.snapshots": [
     "Snapshots",
@@ -145,11 +137,11 @@
   ],
   "terminal.volume_change": [
     "Net volume free-space change",
-    "卷可用空间净变化"
+    "磁盘可用空间变化"
   ],
   "terminal.net_change": [
     "Other disk activity may affect this value.",
-    "其他磁盘活动也可能影响此数值。"
+    "同时进行的其他读写可能影响此数值。"
   ],
   "terminal.cleanup_stop_unconfirmed": [
     "Cleanup service stop unconfirmed",
@@ -383,14 +375,6 @@
     "If stopping leaves a Windows prompt open, decline or cancel it there.",
     "停止后若 Windows 提示仍打开，请在该提示中拒绝或取消。"
   ],
-  "terminal.selected_estimate": [
-    "{p0} selected · {p1}",
-    "已选 {p0} 项 · {p1}"
-  ],
-  "terminal.clean_count": [
-    "Clean {p0} items · {p1}",
-    "清理 {p0} 项 · {p1}"
-  ],
   "terminal.estimated": [
     "{p0} estimated",
     "预计 {p0}"
@@ -569,7 +553,7 @@
   ],
   "terminal.snapshot_shared": [
     "Snapshot data can be shared; logical size is not freed space.",
-    "快照可能共享数据；逻辑大小不等于释放空间。"
+    "快照数据可能被多份共享，逻辑大小不等于实际释放空间。"
   ],
   "terminal.selected_label": [
     "Selected ",
@@ -585,7 +569,7 @@
   ],
   "terminal.logical_separate": [
     "Logical sizes are separate from estimated reclaimable space.",
-    "逻辑大小与预计可回收空间分别统计。"
+    "逻辑大小与实际可回收空间分开统计。"
   ],
   "terminal.details": [
     " Details ",
@@ -594,10 +578,6 @@
   "terminal.location_label": [
     "Location  ",
     "位置      "
-  ],
-  "terminal.handler_label": [
-    "Handler: {p0}",
-    "处理器：{p0}"
   ],
   "terminal.recipe_tty": [
     "Interactive recipe selection requires a TTY; use `spaceprune recipe set <ID>`",
@@ -797,7 +777,7 @@
   ],
   "terminal.handler_prefix": [
     "Handler: ",
-    "处理器："
+    "处理模块："
   ],
   "terminal.theme_aurora": [
     "Aurora",
@@ -813,7 +793,7 @@
   ],
   "terminal.theme_forest": [
     "Forest",
-    "苔原"
+    "森林"
   ],
   "terminal.not_applicable": [
     "N/A",
@@ -866,14 +846,6 @@
   "terminal.uncleaned_unknown": [
     "Uncleaned: {count} items with unknown size",
     "未清理：{count} 项大小未知"
-  ],
-  "terminal.uncleaned_estimate_note": [
-    "Estimates use scan sizes and confirmed processed content; they are separate from cleaned bytes.",
-    "按扫描大小及已确认处理量估算，与已清理大小分开统计。"
-  ],
-  "terminal.in_use_help": [
-    "In-use content was left in place. Close the relevant app and rescan later. Full paths and diagnostics: --output json.",
-    "正在使用的内容已保留，可关闭相关程序后重新扫描。完整路径和详情可通过 --output json 查看。"
   ],
   "terminal.reason_in_use": [
     "In use, skipped",
@@ -931,10 +903,6 @@
     "See details before retrying.",
     "查看详情后重试。"
   ],
-  "terminal.partial_cleanup_help": [
-    "Partly cleaned: processed content is already counted as cleaned; this estimate covers the remaining content.",
-    "已完成部分清理：处理成功的内容已计入清理结果，此处估计剩余未清理部分。"
-  ],
   "terminal.receipt_json_details": [
     "Details: --output json",
     "详情：--output json"
@@ -973,11 +941,11 @@
   ],
   "terminal.memory_reduction": [
     "Observed RAM reduction",
-    "观测到驻留内存减少"
+    "进程内存回落"
   ],
   "terminal.memory_transient": [
     "Process memory can return; shared pages are not global freed RAM or disk space.",
-    "进程内存可再次增长；共享页面减少不等于系统实际释放内存，不计入磁盘空间。"
+    "程序继续运行时内存可能回升；此数值不计入磁盘空间。"
   ],
   "terminal.live_snapshot_size": [
     "Snapshot logical size {size} · {count} groups · {unknown} unmeasured (not freed space)",

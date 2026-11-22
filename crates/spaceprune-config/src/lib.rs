@@ -103,9 +103,10 @@ pub const MANAGEMENT_COMMAND_IDS: [&str; 9] = [
     CLEAN_COMMAND_ID,
 ];
 
-/// 不能用作动态选择器 ID 的固定长选项集合。
-pub const RESERVED_SELECTOR_IDS: [&str; 9] = [
+/// Fixed long option names that cannot be used as dynamic selector IDs.
+pub const RESERVED_SELECTOR_IDS: [&str; 10] = [
     "config",
+    "recipe",
     "scan",
     "clean",
     "select",

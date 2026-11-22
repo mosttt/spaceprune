@@ -314,6 +314,7 @@ impl PermissionBroker {
                 .map_err(|_| PermissionOutcome::AuthorizationUnavailable)?;
             state.epoch = state.epoch.wrapping_add(1);
             state.settings_pending.clear();
+            state.denied.clear();
             std::mem::take(&mut state.sessions)
         };
         self.changed.notify_all();

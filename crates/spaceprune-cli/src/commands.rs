@@ -17,5 +17,5 @@ pub(crate) use themes::run_theme_command;
 use unicode_width::UnicodeWidthStr;
 
 fn pad_cell(value: &str, width: usize) -> String {
-    format!("{value}{}", " ".repeat(width - value.width()))
+    format!("{value}{}", " ".repeat(width.saturating_sub(value.width())))
 }

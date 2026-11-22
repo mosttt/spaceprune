@@ -2,11 +2,6 @@
 /dist/
 /.idea/
 /.vscode/
-/.playwright-mcp/
-/playwright-report/
-/test-results/
-/coverage/
-/spaceprune-final-browser.png
 /.env
 /.env.*
 !/.env.example
@@ -21,6 +16,3 @@
 /signing/
 Thumbs.db
 Desktop.ini
-
-# Unpublished research/candidate archives are maintained outside this public repository.
-/candidates/

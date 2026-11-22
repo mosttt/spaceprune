@@ -40,8 +40,8 @@ Linux 源码调试可使用 `./scripts/run-cli.sh`，每次启动前会一起构
 
 - **先检查再清理**：按模块、文件夹和文件浏览，查看大小、诊断与推荐理由，支持按组或逐项选择。
 - **方案可复用**：用 TOML 配置范围、排除项、时间与大小条件，支持 include、平台条件和变量映射。
-- **终端与脚本**：交互选择、稳定的 `scan`/`clean` 命令、JSON 输出、取消操作、中英文语言偏好及四套终端主题。
-- **内置插件**：通用文件规则、Snapper 快照、Linux 系统资源，以及开发工具缓存／Docker。各 Handler 的适用平台不同，也可通过外部进程插件扩展。
+- **终端与脚本**：交互选择、稳定的 `scan`/`clean` 命令、JSON 输出、`NO_COLOR` 支持、宽字符（CJK）表格对齐、取消操作、中英文语言偏好及四套终端主题（`森林`、`石墨`、`极光`、`星轨`）。
+- **内置插件**：通用文件规则（`builtin.filesystem`）、Snapper 快照（`builtin.snapper`）、Linux 系统资源（`builtin.system-linux`）、Windows 回收站与组件维护（`builtin.system-windows`）、内存维护（`builtin.memory`）、开发工具缓存／Docker（`builtin.developer-tools`）以及宿主注入的移动端文档树（`builtin.mobile-documents`）。各 Handler 的适用平台不同，也可通过外部进程插件扩展。
 - **定时清理**：通过 Linux systemd 用户服务、macOS LaunchAgent 或 Windows 计划任务执行已配置的推荐规则。
 - **Core 可嵌入**：其他程序可通过 `spaceprune::api` 复用能力，也可独立消费纯数据合同，无需终端界面。
 

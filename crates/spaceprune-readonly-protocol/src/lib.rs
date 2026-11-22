@@ -78,13 +78,13 @@ pub const LINUX_SNAPPER_SCAN_SUPPORT_ARGUMENT: &str = "--supports-snapper-scan";
 #[cfg(target_os = "linux")]
 pub const LINUX_SCOPE_SUPPORT_ARGUMENT: &str = "--supports-scope-v6";
 
-/// Helper 协议或本地 IPC 无法安全继续。
+/// Helper protocol or local IPC cannot continue safely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelperError;
 
 impl fmt::Display for HelperError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("只读 Helper 协议不可用")
+        formatter.write_str("read-only helper protocol unavailable")
     }
 }
 

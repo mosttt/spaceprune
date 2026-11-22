@@ -55,26 +55,24 @@ pub(super) fn measure(
             aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
             continue;
         };
-        let handle =
-            match open_anchor(&anchor).and_then(|anchor| open_components(anchor, &components)) {
-                Ok(handle) => handle,
-                Err(()) => {
-                    aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
-                    continue;
-                }
-            };
-        match entry_info(&handle) {
-            Ok(EntryInfo::File(size)) => {
+        let (handle, info) = match open_anchor(&anchor)
+            .and_then(|anchor| open_components(anchor, &components))
+        {
+            Ok(opened) => opened,
+            Err(()) => {
+                aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+                continue;
+            }
+        };
+        match info {
+            EntryInfo::File(size) => {
                 aggregate.accessible_roots = aggregate.accessible_roots.saturating_add(1);
                 aggregate.inspected_entries = aggregate.inspected_entries.saturating_add(1);
                 aggregate.logical_bytes = aggregate.logical_bytes.saturating_add(size);
             }
-            Ok(EntryInfo::Directory) => {
+            EntryInfo::Directory => {
                 aggregate.accessible_roots = aggregate.accessible_roots.saturating_add(1);
                 queue.push_back((handle, 0_usize));
-            }
-            Err(()) => {
-                aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
             }
         }
     }
@@ -85,8 +83,8 @@ pub(super) fn measure(
             if should_stop() {
                 return aggregate;
             }
-            let names = match read_directory_batch(&directory, restart) {
-                Ok(Some(names)) => names,
+            let children = match read_directory_batch(&directory, restart) {
+                Ok(Some(children)) => children,
                 Ok(None) => break,
                 Err(()) => {
                     aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
@@ -94,7 +92,7 @@ pub(super) fn measure(
                 }
             };
             restart = false;
-            for name in names {
+            for child in children {
                 if should_stop() {
                     return aggregate;
                 }
@@ -102,29 +100,37 @@ pub(super) fn measure(
                     aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
                     return aggregate;
                 }
-                if is_execution_artifact(Path::new(&name)) {
+                if is_execution_artifact(Path::new(&child.name))
+                    || child.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
                     aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
                     continue;
                 }
-                let handle = match open_child(&directory, &name) {
-                    Ok(handle) => handle,
-                    Err(()) => {
+                if child.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                    let Ok(size) = u64::try_from(child.end_of_file) else {
                         aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
                         continue;
-                    }
-                };
-                aggregate.inspected_entries = aggregate.inspected_entries.saturating_add(1);
-                match entry_info(&handle) {
-                    Ok(EntryInfo::File(size)) => {
-                        aggregate.logical_bytes = aggregate.logical_bytes.saturating_add(size);
-                    }
-                    Ok(EntryInfo::Directory) if depth < max_depth => {
-                        queue.push_back((handle, depth + 1));
-                    }
-                    Ok(EntryInfo::Directory) | Err(()) => {
-                        aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
-                    }
+                    };
+                    aggregate.inspected_entries = aggregate.inspected_entries.saturating_add(1);
+                    aggregate.logical_bytes = aggregate.logical_bytes.saturating_add(size);
+                    continue;
                 }
+                if depth >= max_depth {
+                    aggregate.inspected_entries = aggregate.inspected_entries.saturating_add(1);
+                    aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+                    continue;
+                }
+                let handle =
+                    match open_relative_with_data(&directory, &child.name, EntryKind::Directory, true)
+                    {
+                        Ok((handle, EntryInfo::Directory)) => handle,
+                        Ok((_, EntryInfo::File(_))) | Err(()) => {
+                            aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+                            continue;
+                        }
+                    };
+                aggregate.inspected_entries = aggregate.inspected_entries.saturating_add(1);
+                queue.push_back((handle, depth + 1));
             }
         }
     }
@@ -234,7 +240,7 @@ fn open_file_beneath_root(
             return Err(ReadonlyFileError::Ineligible);
         }
     }
-    let leaf = open_relative_with_data(
+    let (leaf, _) = open_relative_with_data(
         &parent,
         &relative[relative.len() - 1],
         EntryKind::File,
@@ -315,15 +321,19 @@ fn open_anchor(path: &Path) -> Result<OwnedHandle, ()> {
         .ok_or(())
 }
 
-fn open_components(mut parent: OwnedHandle, components: &[OsString]) -> Result<OwnedHandle, ()> {
+fn open_components(
+    mut parent: OwnedHandle,
+    components: &[OsString],
+) -> Result<(OwnedHandle, EntryInfo), ()> {
+    let mut info = EntryInfo::Directory;
     for (index, component) in components.iter().enumerate() {
-        parent = if index + 1 == components.len() {
-            open_child(&parent, component)?
+        if index + 1 == components.len() {
+            (parent, info) = open_child(&parent, component)?;
         } else {
-            open_relative(&parent, component, EntryKind::Directory)?
-        };
+            parent = open_relative(&parent, component, EntryKind::Directory)?;
+        }
     }
-    Ok(parent)
+    Ok((parent, info))
 }
 
 pub(super) fn valid_metadata_root(path: &Path) -> bool {
@@ -345,9 +355,9 @@ pub(super) fn valid_metadata_root(path: &Path) -> bool {
         .is_some()
 }
 
-fn open_child(parent: &OwnedHandle, name: &OsStr) -> Result<OwnedHandle, ()> {
+fn open_child(parent: &OwnedHandle, name: &OsStr) -> Result<(OwnedHandle, EntryInfo), ()> {
     open_relative_with_data(parent, name, EntryKind::Directory, true)
-        .or_else(|()| open_relative(parent, name, EntryKind::File))
+        .or_else(|()| open_relative_with_data(parent, name, EntryKind::File, false))
 }
 
 fn open_relative(
@@ -355,7 +365,7 @@ fn open_relative(
     name: &OsStr,
     expected: EntryKind,
 ) -> Result<OwnedHandle, ()> {
-    open_relative_with_data(parent, name, expected, false)
+    open_relative_with_data(parent, name, expected, false).map(|(handle, _)| handle)
 }
 
 fn open_relative_with_data(
@@ -363,7 +373,7 @@ fn open_relative_with_data(
     name: &OsStr,
     expected: EntryKind,
     read_data: bool,
-) -> Result<OwnedHandle, ()> {
+) -> Result<(OwnedHandle, EntryInfo), ()> {
     if !valid_relative_name(name) {
         return Err(());
     }
@@ -426,7 +436,7 @@ fn open_relative_with_data(
         (expected, actual),
         (EntryKind::Directory, EntryInfo::Directory) | (EntryKind::File, EntryInfo::File(_))
     ) {
-        Ok(handle)
+        Ok((handle, actual))
     } else {
         Err(())
     }
@@ -536,17 +546,23 @@ fn entry_info(handle: &OwnedHandle) -> Result<EntryInfo, ()> {
     }
 }
 
+struct DirectoryChild {
+    name: OsString,
+    attributes: u32,
+    end_of_file: i64,
+}
+
 fn read_directory_batch(
     directory: &OwnedHandle,
     restart: bool,
-) -> Result<Option<Vec<OsString>>, ()> {
+) -> Result<Option<Vec<DirectoryChild>>, ()> {
     let mut buffer = vec![0_u64; DIRECTORY_BUFFER_BYTES / size_of::<u64>()];
     let class = if restart {
         FileIdBothDirectoryRestartInfo
     } else {
         FileIdBothDirectoryInfo
     };
-    // SAFETY: 缓冲区按 `u64` 对齐、具有声明的可写容量，目录句柄在调用期间有效。
+    // SAFETY: The buffer is u64-aligned with declared writable capacity and the directory handle is valid.
     if unsafe {
         GetFileInformationByHandleEx(
             directory.0,
@@ -556,7 +572,7 @@ fn read_directory_batch(
         )
     } == 0
     {
-        // SAFETY: 紧接失败的 Win32 调用读取线程局部错误码。
+        // SAFETY: Reads the thread-local error code immediately after a failed Win32 call.
         return if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
             Ok(None)
         } else {
@@ -567,7 +583,7 @@ fn read_directory_batch(
     let bytes = buffer.as_ptr().cast::<u8>();
     let name_offset = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
     let mut offset = 0_usize;
-    let mut names = Vec::new();
+    let mut children = Vec::new();
     loop {
         let header_end = offset.checked_add(name_offset).ok_or(())?;
         let structure_end = offset
@@ -576,7 +592,7 @@ fn read_directory_batch(
         if structure_end > DIRECTORY_BUFFER_BYTES || header_end % std::mem::align_of::<u16>() != 0 {
             return Err(());
         }
-        // SAFETY: 头部范围已验证；使用非对齐读取避免依赖系统记录对齐。
+        // SAFETY: Header bounds are verified; unaligned read avoids relying on record alignment.
         let entry =
             unsafe { ptr::read_unaligned(bytes.add(offset).cast::<FILE_ID_BOTH_DIR_INFO>()) };
         let name_bytes = usize::try_from(entry.FileNameLength).map_err(|_| ())?;
@@ -596,7 +612,7 @@ fn read_directory_batch(
         if name_end > record_end || record_end > DIRECTORY_BUFFER_BYTES {
             return Err(());
         }
-        // SAFETY: 文件名边界已经按字节长度验证，起点由结构体字段偏移保证 UTF-16 对齐。
+        // SAFETY: Name bounds are validated by byte length and UTF-16 alignment is guaranteed by offset.
         let name = OsString::from_wide(unsafe {
             std::slice::from_raw_parts(
                 bytes.add(header_end).cast::<u16>(),
@@ -604,14 +620,18 @@ fn read_directory_batch(
             )
         });
         if name != "." && name != ".." {
-            names.push(name);
+            children.push(DirectoryChild {
+                name,
+                attributes: entry.FileAttributes,
+                end_of_file: entry.EndOfFile,
+            });
         }
         if entry.NextEntryOffset == 0 {
             break;
         }
         offset = record_end;
     }
-    Ok(Some(names))
+    Ok(Some(children))
 }
 
 fn valid_relative_name(name: &OsStr) -> bool {

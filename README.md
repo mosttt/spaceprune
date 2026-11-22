@@ -40,8 +40,8 @@ For repeated Linux source development, `./scripts/run-cli.sh` builds the CLI and
 
 - **Inspect before cleanup:** browse modules, folders and files; review sizes, diagnostics and recommendation reasons; select groups or individual items.
 - **Reusable recipes:** configure scope, exclusions and age/size conditions in TOML, with includes, platform conditions and variable mappings.
-- **Terminal and scripts:** interactive selection, stable `scan`/`clean` commands, JSON output, cancellation, English/Chinese language preferences and four terminal themes.
-- **Built-in plugins:** generic filesystem rules, Snapper snapshots, Linux system resources, and developer-tool caches/Docker. Platform support varies by handler; external process plugins can extend the catalog.
+- **Terminal and scripts:** interactive selection, stable `scan`/`clean` commands, JSON output, `NO_COLOR` support, CJK-aware table alignment, cancellation, English/Chinese language preferences and four terminal themes (`Forest`, `Graphite`, `Aurora`, `Orbit`).
+- **Built-in plugins:** generic filesystem rules, Snapper snapshots, Linux system resources (`builtin.system-linux`), Windows Recycle Bin & component servicing (`builtin.system-windows`), memory maintenance (`builtin.memory`), developer-tool caches/Docker (`builtin.developer-tools`), and host-injected mobile document trees (`builtin.mobile-documents`). Platform support varies by handler; external process plugins can extend the catalog.
 - **Scheduled cleanup:** run configured recommendation rules through Linux systemd user services, macOS LaunchAgent or Windows Task Scheduler.
 - **Embeddable Core:** integrate through `spaceprune::api`, or consume the pure data contracts without a terminal interface.
 
