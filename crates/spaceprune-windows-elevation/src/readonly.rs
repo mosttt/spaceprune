@@ -55,15 +55,14 @@ pub(super) fn measure(
             aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
             continue;
         };
-        let (handle, info) = match open_anchor(&anchor)
-            .and_then(|anchor| open_components(anchor, &components))
-        {
-            Ok(opened) => opened,
-            Err(()) => {
-                aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
-                continue;
-            }
-        };
+        let (handle, info) =
+            match open_anchor(&anchor).and_then(|anchor| open_components(anchor, &components)) {
+                Ok(opened) => opened,
+                Err(()) => {
+                    aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+                    continue;
+                }
+            };
         match info {
             EntryInfo::File(size) => {
                 aggregate.accessible_roots = aggregate.accessible_roots.saturating_add(1);
@@ -120,15 +119,18 @@ pub(super) fn measure(
                     aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
                     continue;
                 }
-                let handle =
-                    match open_relative_with_data(&directory, &child.name, EntryKind::Directory, true)
-                    {
-                        Ok((handle, EntryInfo::Directory)) => handle,
-                        Ok((_, EntryInfo::File(_))) | Err(()) => {
-                            aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
-                            continue;
-                        }
-                    };
+                let handle = match open_relative_with_data(
+                    &directory,
+                    &child.name,
+                    EntryKind::Directory,
+                    true,
+                ) {
+                    Ok((handle, EntryInfo::Directory)) => handle,
+                    Ok((_, EntryInfo::File(_))) | Err(()) => {
+                        aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+                        continue;
+                    }
+                };
                 aggregate.inspected_entries = aggregate.inspected_entries.saturating_add(1);
                 queue.push_back((handle, depth + 1));
             }

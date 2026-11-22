@@ -111,10 +111,8 @@ pub(crate) fn run_theme_command(
                     let Some(theme) = pick_theme(active_theme)? else {
                         println!(
                             "{}",
-                            active_theme.stdout(
-                                crate::i18n::text("commands.theme_unchanged"),
-                                Tone::Muted
-                            )
+                            active_theme
+                                .stdout(crate::i18n::text("commands.theme_unchanged"), Tone::Muted)
                         );
                         return Ok(0);
                     };

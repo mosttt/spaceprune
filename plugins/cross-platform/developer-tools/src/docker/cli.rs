@@ -164,7 +164,10 @@ pub(super) fn interface(
 ) -> PluginResult<()> {
     let requirements: Vec<(Vec<&str>, &[&str])> = match kind {
         DockerKind::BuildCache => vec![
-            (vec!["buildx", "du", "--help"], &["--format", "--builder", "--filter"]),
+            (
+                vec!["buildx", "du", "--help"],
+                &["--format", "--builder", "--filter"],
+            ),
             (
                 vec!["buildx", "prune", "--help"],
                 &["--filter", "--builder"],
