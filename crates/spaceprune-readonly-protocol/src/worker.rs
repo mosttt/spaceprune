@@ -128,8 +128,8 @@ pub(super) fn run_macos_request(
     execute_authenticated_payload(native.body(), operation)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn execute_authenticated_payload(
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn execute_authenticated_payload(
     body: &serde_json::Value,
     operation: &OperationContext,
 ) -> Result<serde_json::Value, HelperError> {

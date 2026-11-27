@@ -1,4 +1,4 @@
-use crate::{PreparedRequest, mailbox::Mailbox};
+use crate::{PreparedRequest, ResponseOutcome, mailbox::Mailbox};
 use spaceprune_access::{Interaction, OperationContext, PermissionOutcome};
 use spaceprune_windows_elevation::{ElevatedExitStatus, ElevationError};
 use std::{
@@ -10,14 +10,14 @@ use std::{
     time::Duration,
 };
 
-pub(super) struct Connection {
+pub(super) struct MailboxConnection {
     mailbox: Mailbox,
     closed: Option<Result<(), PermissionOutcome>>,
     cancelled: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<ElevatedExitStatus, ElevationError>>>,
 }
 
-impl Connection {
+impl MailboxConnection {
     pub(super) fn start(operation: &OperationContext) -> Result<Self, PermissionOutcome> {
         super::super::check(operation)?;
         if operation.interaction == Interaction::NonInteractive
@@ -139,8 +139,102 @@ fn shutdown_result(
         Err(_) => Err(PermissionOutcome::AuthorizationUnavailable),
     }
 }
-impl Drop for Connection {
+impl Drop for MailboxConnection {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+pub(super) enum Connection {
+    Service(crate::windows_service::ServiceConnection),
+    Mailbox(MailboxConnection),
+}
+impl Connection {
+    pub(super) fn start(operation: &OperationContext) -> Result<Self, PermissionOutcome> {
+        super::super::check(operation)?;
+        if !spaceprune_windows_elevation::is_packaged_msix_process()
+            && let Ok(image) = super::super::trust::trusted_helper(operation)
+            && let Some(service) =
+                crate::windows_service::ServiceConnection::try_connect(image.path(), operation)
+        {
+            return Ok(Self::Service(service));
+        }
+        MailboxConnection::start(operation).map(Self::Mailbox)
+    }
+    pub(super) fn is_alive(&mut self) -> bool {
+        match self {
+            Self::Service(c) => c.is_alive(),
+            Self::Mailbox(c) => c.is_alive(),
+        }
+    }
+    pub(super) fn close(&mut self) -> Result<(), PermissionOutcome> {
+        match self {
+            Self::Service(_) => Ok(()),
+            Self::Mailbox(c) => c.close(),
+        }
+    }
+    pub(super) fn measure(
+        &mut self,
+        request: &PreparedRequest,
+        operation: &OperationContext,
+    ) -> Result<ResponseOutcome, PermissionOutcome> {
+        match self {
+            Self::Service(c) => c.measure(request, operation),
+            Self::Mailbox(c) => c.measure(request, operation),
+        }
+    }
+    pub(super) fn scan<T: serde::de::DeserializeOwned + Send>(
+        &mut self,
+        request: &PreparedRequest,
+        operation: &OperationContext,
+    ) -> Result<(T, bool), PermissionOutcome> {
+        match self {
+            Self::Service(c) => c.scan(request, operation),
+            Self::Mailbox(c) => c.scan(request, operation),
+        }
+    }
+}
+impl MailboxConnection {
+    pub(super) fn measure(
+        &mut self,
+        request: &PreparedRequest,
+        operation: &OperationContext,
+    ) -> Result<ResponseOutcome, PermissionOutcome> {
+        self.send(request, operation)?;
+        if self.wait(operation)?.trim_end() != "0" {
+            return Err(PermissionOutcome::AuthorizationUnavailable);
+        }
+        request
+            .receive_response_with_operation(operation)
+            .map_err(|_| {
+                super::super::check(operation)
+                    .err()
+                    .unwrap_or(PermissionOutcome::AuthorizationUnavailable)
+            })
+    }
+
+    pub(super) fn scan<T: serde::de::DeserializeOwned + Send>(
+        &mut self,
+        request: &PreparedRequest,
+        operation: &OperationContext,
+    ) -> Result<(T, bool), PermissionOutcome> {
+        self.send(request, operation)?;
+        let stopped = operation.cancellation.child();
+        std::thread::scope(|scope| {
+            let response = scope.spawn(|| request.receive_task::<T>(stopped.signal()));
+            let acknowledgement = self.wait(operation);
+            if !matches!(&acknowledgement, Ok(line) if line.trim_end() == "0") {
+                let _ = request.cancel();
+                stopped.cancel();
+            }
+            let result = response.join();
+            super::super::check(operation)?;
+            if acknowledgement?.trim_end() != "0" {
+                return Err(PermissionOutcome::AuthorizationUnavailable);
+            }
+            result
+                .map_err(|_| PermissionOutcome::AuthorizationUnavailable)?
+                .map_err(|_| PermissionOutcome::AuthorizationUnavailable)
+        })
     }
 }

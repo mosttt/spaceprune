@@ -88,7 +88,7 @@ This can run across platforms without executing helpers, WiX, or Windows Install
 
 ## Installation location and trust
 
-The fixed location is system `ProgramFiles64Folder/SpacePruneNative/native-7-5-<payload-digest>/`. The generation digest includes architecture, capability roles, protocols, signed EXEs, and license materials. External inputs cannot choose the installation directory. Generations can coexist without overwriting or terminating an active older generation. The MSI contains no custom actions, service registration, or old-generation removal actions.
+The fixed location is system `ProgramFiles64Folder/SpacePruneNative/native-7-6-<payload-digest>/`. The generation digest includes architecture, capability roles, protocols, signed EXEs, and license materials. External inputs cannot choose the installation directory. Generations can coexist without overwriting or terminating an active older generation. The MSI contains no custom actions, service registration, or old-generation removal actions.
 
 Windows metadata v7 / cleanup v5 are login-bound bootstrap and IPC protocols. The read payload remains v6 and the confirmed cleanup grant remains v4; Linux/macOS capability probes are unchanged. Older Windows v6/v4 components fail the new probe, so the existing operation prepares the bundled version and revalidates it without reusing old authorization sessions.
 

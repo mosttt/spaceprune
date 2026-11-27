@@ -44,7 +44,7 @@ pub(crate) fn prepare_helper(
 }
 
 /// Keep the verified image and its ancestors held through the subsequent UAC launch.
-pub(crate) fn trusted_helper(
+pub fn trusted_helper(
     operation: &OperationContext,
 ) -> Result<TrustedExecutable, PermissionOutcome> {
     super::check(operation)?;

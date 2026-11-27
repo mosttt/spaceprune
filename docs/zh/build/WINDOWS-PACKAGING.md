@@ -87,7 +87,7 @@ python3 scripts/windows-native-package.py prepare \
 
 ## 安装位置与信任
 
-固定位置是系统 `ProgramFiles64Folder/SpacePruneNative/native-7-5-<payload-digest>/`。代次摘要包含架构、能力角色、协议、签名 EXE 和许可证材料；不接受外部输入选择安装目录。不同代次可以并存，不覆盖或终止仍在运行的旧代次。MSI 不含自定义动作、服务注册或旧代次删除动作。
+固定位置是系统 `ProgramFiles64Folder/SpacePruneNative/native-7-6-<payload-digest>/`。代次摘要包含架构、能力角色、协议、签名 EXE 和许可证材料；不接受外部输入选择安装目录。不同代次可以并存，不覆盖或终止仍在运行的旧代次。MSI 不含自定义动作、服务注册或旧代次删除动作。
 
 Windows 的 metadata v7 / cleanup v5 是登录绑定的引导与 IPC 协议；读取 payload 仍为 v6，已确认清理 grant 仍为 v4，Linux/macOS 的能力探针不变。旧 Windows v6/v4 组件无法通过新探针，在原操作中按既有流程自动准备随包新版，再重新验证，不复用旧授权会话。
 

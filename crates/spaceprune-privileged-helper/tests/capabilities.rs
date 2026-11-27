@@ -152,16 +152,17 @@ fn windows_login_bound_helpers_reject_account_bound_bootstrap_probes() {
         ),
         (
             env!("CARGO_BIN_EXE_spaceprune-cleanup-helper"),
-            "--supports-cleanup-v5",
+            "--supports-cleanup-v6",
         ),
     ];
     for (program, own_probe) in programs {
         for probe in [
             "--supports-windows-metadata-v6",
+            "--supports-cleanup-v5",
             "--supports-cleanup-v4",
             "--supports-scope-v6",
             "--supports-windows-metadata-v7",
-            "--supports-cleanup-v5",
+            "--supports-cleanup-v6",
         ] {
             let status = Command::new(program)
                 .arg(probe)

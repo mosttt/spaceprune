@@ -34,10 +34,10 @@ class WindowsPackageTests(unittest.TestCase):
             root = Path(temporary)
             binaries = self.payload(root)
             layout = load_layout(CORE, TARGET, binaries)
-            self.assertTrue(layout["generationDirectory"].startswith("native-7-5-"))
+            self.assertTrue(layout["generationDirectory"].startswith("native-7-6-"))
             self.assertEqual({entry["filename"]: entry["probe"] for entry in layout["components"]}, {
                 "spaceprune-readonly-helper.exe": "--supports-windows-metadata-v7",
-                "spaceprune-cleanup-helper.exe": "--supports-cleanup-v5",
+                "spaceprune-cleanup-helper.exe": "--supports-cleanup-v6",
             })
             wxs = prepare(layout, binaries, root / "metadata", REVISION)
             document = ET.parse(wxs)

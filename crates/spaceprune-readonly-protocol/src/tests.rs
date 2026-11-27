@@ -447,3 +447,53 @@ fn metadata_measurement_excludes_interrupted_execution_artifacts() {
     assert_eq!(aggregate.skipped_entries, 2);
     assert_eq!(aggregate.accessible_roots, 1);
 }
+
+#[cfg(windows)]
+#[test]
+fn service_invocations_require_exact_arguments_before_dispatch() {
+    use spaceprune_windows_elevation::*;
+    let parse = |args: &[&str]| {
+        parse_helper_invocation(
+            std::iter::once("helper")
+                .chain(args.iter().copied())
+                .map(OsString::from),
+        )
+    };
+    let sid = "S-1-5-21-1-2-3-1001";
+    assert!(matches!(
+        parse(&[READONLY_SERVICE_RUN_ARGUMENT]),
+        HelperInvocation::ServiceRun
+    ));
+    assert!(
+        matches!(parse(&[READONLY_SERVICE_INSTALL_ARGUMENT,sid]), HelperInvocation::ServiceInstall(value) if value==sid)
+    );
+    assert!(matches!(
+        parse(&[READONLY_SERVICE_UNINSTALL_ARGUMENT]),
+        HelperInvocation::ServiceUninstall
+    ));
+    for args in [
+        vec![READONLY_SERVICE_RUN_ARGUMENT, sid],
+        vec![READONLY_SERVICE_INSTALL_ARGUMENT],
+        vec![READONLY_SERVICE_INSTALL_ARGUMENT, "S-1-5-18"],
+        vec![READONLY_SERVICE_INSTALL_ARGUMENT, sid, "extra"],
+        vec![READONLY_SERVICE_UNINSTALL_ARGUMENT, sid],
+    ] {
+        assert!(matches!(parse(&args), HelperInvocation::Invalid));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn filesystem_scan_rejects_non_local_prefixes_before_probing_ancestors() {
+    for root in [
+        r"\\localhost\share\fixture\data",
+        r"\\?\UNC\localhost\share\fixture\data",
+        r"\\.\pipe\fixture\data",
+    ] {
+        assert!(!helper_root_is_valid_with(
+            Path::new(root),
+            HelperOperation::ScanFilesystemTask,
+            |_| { panic!("Non-local paths must be rejected before the first metadata probe") }
+        ));
+    }
+}

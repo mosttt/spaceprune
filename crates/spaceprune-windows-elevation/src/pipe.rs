@@ -88,14 +88,66 @@ impl LocalPipe {
         })
     }
 
+    /// Create a local single-instance service pipe for one validated Windows account.
+    pub fn create_service(value: &str, authorized_user_sid: &str) -> io::Result<Self> {
+        if !crate::is_valid_windows_sid(authorized_user_sid) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let name = name(value)?;
+        let descriptor = Descriptor::new(&format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;{authorized_user_sid})"
+        ))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: Name and security descriptor are held; the unique pipe rejects remote clients.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                0,
+                &attributes,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            // SAFETY: The successful call transferred ownership of this handle.
+            file: unsafe { File::from_raw_handle(handle) },
+            server: true,
+        })
+    }
+
     /// Connect without granting the server the ability to impersonate an elevated client.
     pub fn connect(value: &str) -> io::Result<Self> {
+        Self::connect_with_access(value, 0x8000_0000 | 0x4000_0000)
+    }
+
+    /// Connect to the metadata service without requesting permission to create a pipe instance.
+    pub fn connect_service(value: &str) -> io::Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        };
+        Self::connect_with_access(
+            value,
+            FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+        )
+    }
+
+    fn connect_with_access(value: &str, access: u32) -> io::Result<Self> {
         let name = name(value)?;
         // SAFETY: The local endpoint is validated; SECURITY_IDENTIFICATION prevents token impersonation.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                0x8000_0000 | 0x4000_0000,
+                access,
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -125,7 +177,7 @@ impl LocalPipe {
         }
         // SAFETY: PIPE_NOWAIT makes a synchronous null-overlapped connect nonblocking.
         if unsafe { ConnectNamedPipe(self.file.as_raw_handle(), ptr::null_mut()) } != 0 {
-            return Ok(true);
+            return Ok(self.peer_process_id().is_ok());
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error().map(|code| code as u32) {
@@ -154,6 +206,21 @@ impl LocalPipe {
             Err(io::Error::last_os_error())
         } else {
             Ok(pid)
+        }
+    }
+
+    /// Inspect connection liveness without consuming bytes from the stream.
+    pub fn is_connected(&self) -> bool {
+        // SAFETY: The handle is held and PeekNamedPipe permits all optional outputs to be null.
+        unsafe {
+            windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                self.file.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) != 0
         }
     }
 

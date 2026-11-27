@@ -97,9 +97,9 @@ impl Connection {
         request: &PreparedRequest,
         operation: &OperationContext,
     ) -> Result<ResponseOutcome, PermissionOutcome> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         return self.inner.measure(request, operation);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             self.inner.send(request, operation)?;
             if self.inner.wait(operation)?.trim_end() != "0" {
@@ -120,9 +120,9 @@ impl Connection {
         request: &PreparedRequest,
         operation: &OperationContext,
     ) -> Result<(T, bool), PermissionOutcome> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         return self.inner.scan(request, operation);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             self.inner.send(request, operation)?;
             let stopped = operation.cancellation.child();

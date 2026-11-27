@@ -19,6 +19,8 @@ use std::collections::VecDeque;
 
 mod measurement;
 mod request;
+#[cfg(windows)]
+mod windows_service;
 mod worker;
 use measurement::measure_roots;
 pub use request::PreparedRequest;
@@ -180,12 +182,31 @@ pub fn run_from_environment() -> Option<i32> {
     run_from_arguments(std::env::args_os())
 }
 
+#[cfg(windows)]
+fn service_exit_code(result: Result<(), spaceprune_windows_elevation::ElevationError>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(spaceprune_windows_elevation::ElevationError::TimedOut) => 75,
+        Err(_) => 1,
+    }
+}
+
 fn run_from_arguments(args: impl IntoIterator<Item = OsString>) -> Option<i32> {
     match parse_helper_invocation(args) {
         HelperInvocation::NotHelper => None,
         HelperInvocation::Invalid => Some(64),
         #[cfg(target_os = "windows")]
         HelperInvocation::WindowsSessionSupport => Some(0),
+        #[cfg(windows)]
+        HelperInvocation::ServiceRun => Some(i32::from(windows_service::run_service().is_err())),
+        #[cfg(windows)]
+        HelperInvocation::ServiceInstall(sid) => {
+            Some(service_exit_code(windows_service::install_service(&sid)))
+        }
+        #[cfg(windows)]
+        HelperInvocation::ServiceUninstall => {
+            Some(service_exit_code(windows_service::uninstall_service()))
+        }
         #[cfg(target_os = "windows")]
         HelperInvocation::WindowsSession { bootstrap, nonce } => {
             Some(if mailbox::run(&bootstrap, &nonce).is_ok() {
@@ -273,6 +294,12 @@ enum HelperInvocation {
     Invalid,
     #[cfg(target_os = "windows")]
     WindowsSessionSupport,
+    #[cfg(windows)]
+    ServiceRun,
+    #[cfg(windows)]
+    ServiceInstall(String),
+    #[cfg(windows)]
+    ServiceUninstall,
     #[cfg(target_os = "windows")]
     WindowsSession {
         bootstrap: PathBuf,
@@ -340,6 +367,35 @@ fn parse_helper_invocation(args: impl IntoIterator<Item = OsString>) -> HelperIn
         };
     }
     #[cfg(target_os = "windows")]
+    {
+        use spaceprune_windows_elevation::*;
+        match first.to_str() {
+            Some(READONLY_SERVICE_RUN_ARGUMENT) => {
+                return if args.next().is_none() {
+                    HelperInvocation::ServiceRun
+                } else {
+                    HelperInvocation::Invalid
+                };
+            }
+            Some(READONLY_SERVICE_UNINSTALL_ARGUMENT) => {
+                return if args.next().is_none() {
+                    HelperInvocation::ServiceUninstall
+                } else {
+                    HelperInvocation::Invalid
+                };
+            }
+            Some(READONLY_SERVICE_INSTALL_ARGUMENT) => {
+                return match (args.next().and_then(|s| s.into_string().ok()), args.next()) {
+                    (Some(sid), None) if is_valid_windows_sid(&sid) => {
+                        HelperInvocation::ServiceInstall(sid)
+                    }
+                    _ => HelperInvocation::Invalid,
+                };
+            }
+            _ => (),
+        }
+    }
+    #[cfg(windows)]
     if first == mailbox::ARGUMENT {
         let (Some(bootstrap), Some(nonce), None) = (args.next(), args.next(), args.next()) else {
             return HelperInvocation::Invalid;
@@ -435,46 +491,57 @@ fn request_root_shape_is_valid(operation: HelperOperation, roots: &[PathBuf]) ->
 }
 
 fn helper_root_is_valid(path: &Path, operation: HelperOperation) -> bool {
+    helper_root_is_valid_with(path, operation, |ancestor| {
+        !fs::symlink_metadata(ancestor)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn helper_root_is_valid_with(
+    path: &Path,
+    operation: HelperOperation,
+    exists: impl Fn(&Path) -> bool,
+) -> bool {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return false;
+    }
     // An absent optional recipe root must not block inspection of other registered roots.
     let existing = if matches!(
         operation,
         HelperOperation::ScanFilesystemTask | HelperOperation::ScanSystemCacheTask
     ) {
-        path.ancestors().find(|ancestor| {
-            !fs::symlink_metadata(ancestor)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        })
+        path.ancestors().find(|ancestor| exists(ancestor))
     } else {
         Some(path)
     };
-    path.is_absolute()
-        && !path
-            .components()
-            .any(|component| component == Component::ParentDir)
-        && existing.is_some_and(|existing| {
-            #[cfg(target_os = "windows")]
-            {
-                spaceprune_windows_elevation::valid_metadata_root(existing)
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                fs::symlink_metadata(existing)
-                    .is_ok_and(|metadata| !metadata.file_type().is_symlink())
-                    && fs::canonicalize(existing).is_ok_and(|canonical| canonical == existing)
-            }
-        })
-        && match operation {
-            HelperOperation::MeasureRegisteredSource => {
-                !root_is_too_broad(path) && privileged_root_is_allowlisted(path)
-            }
-            HelperOperation::MeasureNavigationBoundary => !root_is_filesystem_root(path),
-            HelperOperation::ScanFilesystemTask | HelperOperation::ScanSystemCacheTask => {
-                !root_is_too_broad(path)
-            }
-            HelperOperation::ScanSnapperTask
-            | HelperOperation::InspectSnapperTask
-            | HelperOperation::ScanTmpfilesPolicy => false,
+    existing.is_some_and(|existing| {
+        #[cfg(target_os = "windows")]
+        {
+            spaceprune_windows_elevation::valid_metadata_root(existing)
         }
+        #[cfg(not(target_os = "windows"))]
+        {
+            fs::symlink_metadata(existing).is_ok_and(|metadata| !metadata.file_type().is_symlink())
+                && fs::canonicalize(existing).is_ok_and(|canonical| canonical == existing)
+        }
+    }) && match operation {
+        HelperOperation::MeasureRegisteredSource => {
+            !root_is_too_broad(path) && privileged_root_is_allowlisted(path)
+        }
+        HelperOperation::MeasureNavigationBoundary => !root_is_filesystem_root(path),
+        HelperOperation::ScanFilesystemTask | HelperOperation::ScanSystemCacheTask => {
+            !root_is_too_broad(path)
+        }
+        HelperOperation::ScanSnapperTask
+        | HelperOperation::InspectSnapperTask
+        | HelperOperation::ScanTmpfilesPolicy => false,
+    }
 }
 
 fn privileged_root_is_allowlisted(path: &Path) -> bool {

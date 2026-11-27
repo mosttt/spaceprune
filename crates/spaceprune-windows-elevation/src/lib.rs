@@ -52,9 +52,15 @@ mod installer;
 #[cfg(target_os = "windows")]
 pub use host_process::{HostProcess, current_process_creation_time};
 #[cfg(target_os = "windows")]
-pub use installation::{SignedFile, TrustedExecutable};
+pub use installation::{
+    SignedFile, TrustedExecutable, executable_signer_cert_der, verify_process_peer,
+};
+#[cfg(windows)]
+mod readonly_service;
 #[cfg(target_os = "windows")]
 pub use installer::install_package_in_worker;
+#[cfg(windows)]
+pub use readonly_service::*;
 #[cfg(any(windows, test))]
 mod system_locations;
 #[cfg(windows)]

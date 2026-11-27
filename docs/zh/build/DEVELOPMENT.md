@@ -2,6 +2,8 @@
 
 Windows 清理通过命名管道分块传输确认清单，支持超过管道缓冲区的大批量清单。运行时的 `spaceprune-readonly-*` 和 `spaceprune-cleanup-*` 目录属于保留目录：扫描跳过，递归清理保留，包括确认后才创建的目录。
 
+Windows 宿主可以选择启用仅用于元数据扫描的 `SpacePruneReadonlyService`。SCM 启动原生 Program Files 下已签名的只读组件。本机管道验证账户和签名证书后才接受有界的只读请求。服务缺失或不匹配时，元数据请求使用原有授权流程。清理受保护项目仍须逐次通过 UAC 确认。
+
 本仓库是独立的 Rust workspace，提供 MIT 许可的 Core、CLI 与内置插件。构建和开发仅需本仓库及公开依赖。
 
 ## 1. 源码与工具链
