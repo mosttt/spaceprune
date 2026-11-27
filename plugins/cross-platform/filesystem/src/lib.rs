@@ -7,9 +7,10 @@
 //! 每个根路径拥有独立的 include 白名单和 exclude 黑名单。规则匹配相对路径，
 //! 支持 `*`、`?`、`[...]` 和 `**`，并始终由 exclude 获得更高优先级。
 
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::BTreeSet,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -62,7 +63,25 @@ pub fn scan_readonly(
         ));
     }
     PathsHandler.validate(task)?;
-    PathsHandler.scan(task, progress, context)
+    PathsHandler.scan_impl(task, progress, context, false, &[])
+}
+
+/// Run the built-in metadata scanner with strict root-to-leaf no-follow opening and optional
+/// pre-validated root identities (used by privileged read-only helpers).
+pub fn scan_readonly_strict(
+    task: &TaskRequest,
+    expected_root_identities: &[Option<spaceprune_access::filesystem::FileIdentity>],
+    progress: &dyn ProgressSink,
+    context: &OperationContext,
+) -> PluginResult<HandlerScanResult> {
+    if task.handler_id != "builtin.filesystem/paths" {
+        return Err(PluginError::new(
+            "invalid-readonly-handler",
+            spaceprune_plugin_api::messages::text("filesystem.readonly_only"),
+        ));
+    }
+    PathsHandler.validate(task)?;
+    PathsHandler.scan_impl(task, progress, context, true, expected_root_identities)
 }
 
 /// 将本插件的全部 Handler 注册到执行器。
@@ -130,7 +149,7 @@ struct RootMatcher {
 
 #[derive(Debug, Default)]
 struct Collected {
-    paths: Vec<PathBuf>,
+    candidates: Vec<SelectedCandidate>,
     contains_excluded: bool,
 }
 
@@ -184,110 +203,7 @@ impl Handler for PathsHandler {
         progress: &dyn ProgressSink,
         context: &OperationContext,
     ) -> PluginResult<HandlerScanResult> {
-        let options = parse_options(task)?;
-        let recommend = parse_recommend(task)?;
-        let minimum = recommend
-            .min_size
-            .as_deref()
-            .map(core_fs::parse_bytes)
-            .transpose()?
-            .unwrap_or(0);
-        let older_than = recommend
-            .older_than
-            .as_deref()
-            .map(core_fs::parse_duration)
-            .transpose()?;
-        let mut result = HandlerScanResult::default();
-        let mut seen = BTreeSet::new();
-        let mut measurement = spaceprune_plugin_api::ScanMeasurement::default();
-        progress.record_scan(task, measurement);
-
-        for (root_index, root_options) in options.roots.iter().enumerate() {
-            if context.is_stopped() {
-                break;
-            }
-            let root = resolve_root(&root_options.path)?;
-            if let Err(error) = validate_persistent_bindings(root_options, &root) {
-                result.issues.push(HandlerIssue {
-                    code: None,
-                    level: IssueLevel::Error,
-                    message: error.to_string(),
-                    location: Some(root.display().to_string()),
-                    io_failure: Some(spaceprune_access::error::classify(&error)),
-                });
-                continue;
-            }
-            if fs::symlink_metadata(&root)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                continue;
-            }
-            let matcher = RootMatcher::compile(root_options)?;
-            emit_progress(
-                progress,
-                task,
-                ProgressPhase::Scan,
-                None,
-                None,
-                spaceprune_plugin_api::messages::message(
-                    "filesystem.check_root",
-                    &[("p0", (root.display()).to_string())],
-                ),
-            );
-            let paths = collect_selection(
-                &root,
-                root_options,
-                &matcher,
-                &options,
-                &mut result.issues,
-                context,
-            );
-            let total = paths.len();
-            let mut updated = Instant::now();
-            for (index, path) in paths.into_iter().enumerate() {
-                if context.is_stopped() {
-                    break;
-                }
-                let previous_items = result.items.len();
-                if seen.insert(path.clone()) {
-                    append_item(
-                        &mut result,
-                        &path,
-                        ScanRoot {
-                            path: &root,
-                            index: root_index,
-                        },
-                        &recommend,
-                        minimum,
-                        older_than,
-                        context,
-                    );
-                }
-                for item in &result.items[previous_items..] {
-                    measurement.add_item(item);
-                }
-                if index == 0
-                    || index + 1 == total
-                    || updated.elapsed() >= Duration::from_millis(100)
-                {
-                    emit_progress(
-                        progress,
-                        task,
-                        ProgressPhase::Measure,
-                        Some(index + 1),
-                        Some(total),
-                        spaceprune_plugin_api::messages::message(
-                            "filesystem.measure_candidate",
-                            &[("p0", (path.display()).to_string())],
-                        ),
-                    );
-                    progress.record_scan(task, measurement);
-                    updated = Instant::now();
-                }
-            }
-        }
-        progress.record_scan(task, measurement);
-        Ok(result)
+        self.scan_impl(task, progress, context, false, &[])
     }
 
     fn clean(
@@ -340,6 +256,278 @@ impl Handler for PathsHandler {
             .iter()
             .map(|group| clean_local(group.task, group.items, progress, context))
             .collect()
+    }
+}
+
+impl PathsHandler {
+    fn scan_impl(
+        &self,
+        task: &TaskRequest,
+        progress: &dyn ProgressSink,
+        context: &OperationContext,
+        strict: bool,
+        expected_root_identities: &[Option<spaceprune_access::filesystem::FileIdentity>],
+    ) -> PluginResult<HandlerScanResult> {
+        use spaceprune_access::filesystem::{NoFollowDirectory, NoFollowRoot};
+        let options = parse_options(task)?;
+        let recommend = parse_recommend(task)?;
+        let minimum = recommend
+            .min_size
+            .as_deref()
+            .map(core_fs::parse_bytes)
+            .transpose()?
+            .unwrap_or(0);
+        let older_than = recommend
+            .older_than
+            .as_deref()
+            .map(core_fs::parse_duration)
+            .transpose()?;
+        let mut result = HandlerScanResult::default();
+        let mut seen = BTreeSet::new();
+        let mut measurement = spaceprune_plugin_api::ScanMeasurement::default();
+        let mut estimated_bytes: usize =
+            serde_json::to_vec(&result).map_or(23, |bytes| bytes.len());
+        let output_limit = context.budget.output_bytes;
+        if estimated_bytes > output_limit {
+            return Err(PluginError::new(
+                "output-budget-exceeded",
+                "Scan output exceeded the configured byte budget.",
+            ));
+        }
+        let mut selection_budget = SelectionBudget::from_context(context, estimated_bytes);
+        progress.record_scan(task, measurement);
+
+        for (root_index, root_options) in options.roots.iter().enumerate() {
+            if context.is_stopped() {
+                break;
+            }
+            let root = resolve_root(&root_options.path)?;
+            let list_root = root_options.bindings.is_empty()
+                || root_options
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.relative.is_empty());
+            let opened = NoFollowDirectory::open_for_scan(&root, strict, list_root);
+            let opened = match opened {
+                Ok(opened) => opened,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && root_options.bindings.is_empty()
+                        && root_options.scope
+                            != spaceprune_contracts::rule::RuleScope::ExactFile =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    let level = if !root_options.bindings.is_empty()
+                        || root_options.scope == spaceprune_contracts::rule::RuleScope::ExactFile
+                    {
+                        IssueLevel::Error
+                    } else {
+                        IssueLevel::Warning
+                    };
+                    let issue = HandlerIssue {
+                        code: None,
+                        level,
+                        message: if level == IssueLevel::Error {
+                            error.to_string()
+                        } else {
+                            spaceprune_plugin_api::messages::message(
+                                "filesystem.read_path",
+                                &[("error", error.to_string())],
+                            )
+                        },
+                        location: Some(root.display().to_string()),
+                        io_failure: Some(spaceprune_access::error::classify(&error)),
+                    };
+                    let separator = usize::from(!result.issues.is_empty());
+                    estimated_bytes = estimated_bytes.saturating_add(separator).saturating_add(
+                        serde_json::to_vec(&issue).map_or(128, |bytes| bytes.len()),
+                    );
+                    selection_budget.charge_issue(&issue);
+                    result.issues.push(issue);
+                    if selection_budget.exceeded || estimated_bytes > output_limit {
+                        return Err(PluginError::new(
+                            "output-budget-exceeded",
+                            "Scan output exceeded the configured byte budget.",
+                        ));
+                    }
+                    continue;
+                }
+            };
+            if let Some(Some(expected)) = expected_root_identities.get(root_index) {
+                let observed = match &opened {
+                    NoFollowRoot::Directory(_, id) => id,
+                    NoFollowRoot::NonDirectory { stat, .. } => &stat.identity,
+                };
+                if observed != expected {
+                    let error = spaceprune_access::error::failure(
+                        spaceprune_access::IoFailureKind::TargetChanged,
+                        spaceprune_plugin_api::messages::text(
+                            "filesystem.changed_during_measurement",
+                        ),
+                    );
+                    let issue = HandlerIssue {
+                        code: None,
+                        level: IssueLevel::Error,
+                        message: error.to_string(),
+                        location: Some(root.display().to_string()),
+                        io_failure: Some(spaceprune_access::error::classify(&error)),
+                    };
+                    let separator = usize::from(!result.issues.is_empty());
+                    estimated_bytes = estimated_bytes.saturating_add(separator).saturating_add(
+                        serde_json::to_vec(&issue).map_or(128, |bytes| bytes.len()),
+                    );
+                    selection_budget.charge_issue(&issue);
+                    result.issues.push(issue);
+                    if selection_budget.exceeded || estimated_bytes > output_limit {
+                        return Err(PluginError::new(
+                            "output-budget-exceeded",
+                            "Scan output exceeded the configured byte budget.",
+                        ));
+                    }
+                    continue;
+                }
+            }
+            if let Err(error) =
+                validate_persistent_bindings_anchored(root_options, &opened, context)
+            {
+                if context.is_stopped() {
+                    break;
+                }
+                let issue = HandlerIssue {
+                    code: None,
+                    level: IssueLevel::Error,
+                    message: error.to_string(),
+                    location: Some(root.display().to_string()),
+                    io_failure: Some(spaceprune_access::error::classify(&error)),
+                };
+                let separator = usize::from(!result.issues.is_empty());
+                estimated_bytes = estimated_bytes
+                    .saturating_add(separator)
+                    .saturating_add(serde_json::to_vec(&issue).map_or(128, |bytes| bytes.len()));
+                selection_budget.charge_issue(&issue);
+                result.issues.push(issue);
+                if selection_budget.exceeded || estimated_bytes > output_limit {
+                    return Err(PluginError::new(
+                        "output-budget-exceeded",
+                        "Scan output exceeded the configured byte budget.",
+                    ));
+                }
+                continue;
+            }
+            let matcher = RootMatcher::compile(root_options)?;
+            emit_progress(
+                progress,
+                task,
+                ProgressPhase::Scan,
+                None,
+                None,
+                spaceprune_plugin_api::messages::message(
+                    "filesystem.check_root",
+                    &[("p0", (root.display()).to_string())],
+                ),
+            );
+            let issues_before_collect = result.issues.len();
+            let candidates = collect_selection(
+                &root,
+                &opened,
+                root_options,
+                &matcher,
+                &options,
+                &mut result.issues,
+                context,
+                &mut selection_budget,
+                &seen,
+            );
+            for (offset, issue) in result.issues[issues_before_collect..].iter().enumerate() {
+                let separator = usize::from(issues_before_collect + offset > 0);
+                estimated_bytes = estimated_bytes
+                    .saturating_add(separator)
+                    .saturating_add(serde_json::to_vec(issue).map_or(128, |bytes| bytes.len()));
+            }
+            if selection_budget.exceeded || estimated_bytes > output_limit {
+                return Err(PluginError::new(
+                    "output-budget-exceeded",
+                    "Scan output exceeded the configured byte budget.",
+                ));
+            }
+            let total = candidates.len();
+            let mut updated = Instant::now();
+            for (index, candidate) in candidates.into_iter().enumerate() {
+                if context.is_stopped() {
+                    break;
+                }
+                let previous_items = result.items.len();
+                let previous_issues = result.issues.len();
+                if seen.insert(candidate.path.clone()) {
+                    append_item(
+                        &mut result,
+                        &candidate,
+                        ScanRoot {
+                            path: &root,
+                            index: root_index,
+                            opened: &opened,
+                        },
+                        &recommend,
+                        minimum,
+                        older_than,
+                        context,
+                    );
+                }
+                for (offset, item) in result.items[previous_items..].iter().enumerate() {
+                    measurement.add_item(item);
+                    let separator = usize::from(previous_items + offset > 0);
+                    estimated_bytes = estimated_bytes
+                        .saturating_add(separator)
+                        .saturating_add(serde_json::to_vec(item).map_or(256, |bytes| bytes.len()));
+                    if estimated_bytes > output_limit {
+                        return Err(PluginError::new(
+                            "output-budget-exceeded",
+                            "Scan output exceeded the configured byte budget.",
+                        ));
+                    }
+                }
+                for (offset, issue) in result.issues[previous_issues..].iter().enumerate() {
+                    let separator = usize::from(previous_issues + offset > 0);
+                    estimated_bytes = estimated_bytes
+                        .saturating_add(separator)
+                        .saturating_add(serde_json::to_vec(issue).map_or(128, |bytes| bytes.len()));
+                    if estimated_bytes > output_limit {
+                        return Err(PluginError::new(
+                            "output-budget-exceeded",
+                            "Scan output exceeded the configured byte budget.",
+                        ));
+                    }
+                }
+                if index == 0
+                    || index + 1 == total
+                    || updated.elapsed() >= Duration::from_millis(100)
+                {
+                    emit_progress(
+                        progress,
+                        task,
+                        ProgressPhase::Measure,
+                        Some(index + 1),
+                        Some(total),
+                        spaceprune_plugin_api::messages::message(
+                            "filesystem.measure_candidate",
+                            &[("p0", (candidate.path.display()).to_string())],
+                        ),
+                    );
+                    progress.record_scan(task, measurement);
+                    updated = Instant::now();
+                }
+            }
+        }
+        if serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() > output_limit) {
+            return Err(PluginError::new(
+                "output-budget-exceeded",
+                "Scan output exceeded the configured byte budget.",
+            ));
+        }
+        progress.record_scan(task, measurement);
+        Ok(result)
     }
 }
 

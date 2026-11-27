@@ -2,7 +2,7 @@
 
 Windows cleanup streams confirmed plans in bounded named-pipe chunks, including plans larger than the transport buffer. Runtime `spaceprune-readonly-*` and `spaceprune-cleanup-*` directories are reserved: scanning skips them and recursive cleanup preserves them, including directories created after confirmation.
 
-Windows hosts can opt into the metadata-only `SpacePruneReadonlyService`. The SCM starts the signed read-only helper from native Program Files. A local pipe validates the account and signer before accepting bounded read-only requests. A missing or incompatible service falls back to the existing metadata authorization flow. Protected cleanup uses its own per-operation UAC confirmation.
+Windows hosts can opt into the metadata-only `SpacePruneReadonlyService`. The SCM starts the signed read-only helper from native Program Files. A local pipe validates the configured account and a signed, administrator-protected native Program Files caller executable before accepting bounded read-only requests. A missing, stopped, or incompatible service falls back to the existing metadata authorization flow. Protected cleanup uses its own per-operation UAC confirmation.
 
 This independent Rust workspace provides MIT-licensed Core libraries, CLI and built-in plugins. Development requires only this repository and public dependencies.
 

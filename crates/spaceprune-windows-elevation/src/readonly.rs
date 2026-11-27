@@ -39,11 +39,21 @@ pub(super) fn measure(
     roots: &[PathBuf],
     max_entries: u64,
     max_depth: usize,
+    should_stop: impl FnMut() -> bool,
+) -> ReadonlyMetadata {
+    measure_verified(roots, &[], max_entries, max_depth, should_stop)
+}
+
+pub(super) fn measure_verified(
+    roots: &[PathBuf],
+    expected_identities: &[Option<PinnedRootIdentity>],
+    max_entries: u64,
+    max_depth: usize,
     mut should_stop: impl FnMut() -> bool,
 ) -> ReadonlyMetadata {
     let mut aggregate = ReadonlyMetadata::default();
     let mut queue = VecDeque::new();
-    for root in roots {
+    for (index, root) in roots.iter().enumerate() {
         if should_stop() {
             return aggregate;
         }
@@ -51,6 +61,7 @@ pub(super) fn measure(
             aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
             continue;
         }
+        let require_directory = path_requires_directory(root);
         let Some((anchor, components)) = split_absolute_path(root) else {
             aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
             continue;
@@ -63,6 +74,16 @@ pub(super) fn measure(
                     continue;
                 }
             };
+        if require_directory && !matches!(info, EntryInfo::Directory) {
+            aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+            continue;
+        }
+        if let Some(Some(expected)) = expected_identities.get(index)
+            && handle_root_identity(&handle).ok().as_ref() != Some(expected)
+        {
+            aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+            continue;
+        }
         match info {
             EntryInfo::File(size) => {
                 aggregate.accessible_roots = aggregate.accessible_roots.saturating_add(1);
@@ -338,23 +359,332 @@ fn open_components(
     Ok((parent, info))
 }
 
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+const STATUS_SHARING_VIOLATION: i32 = 0xC000_0043_u32 as i32;
+
+/// Stable Windows volume and object identity captured from a pinned root handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedRootIdentity {
+    /// Volume serial number (`FILE_ID_INFO::VolumeSerialNumber`).
+    pub device: u64,
+    /// Lower 64 bits of `FILE_ID_INFO::FileId`.
+    pub inode: u64,
+    /// Upper 64 bits of `FILE_ID_INFO::FileId`.
+    pub high: u64,
+    /// Non-negative Windows `FILE_BASIC_INFO::CreationTime`, when representable.
+    pub birth: Option<u64>,
+}
+
+/// Held local directory/file handles from drive root to a validated metadata root,
+/// preventing ancestor directory rename/reparse replacement for the lifetime of the guard.
+pub struct PinnedMetadataRoot {
+    _handles: Vec<OwnedHandle>,
+    exists: bool,
+    identity: Option<PinnedRootIdentity>,
+}
+
+impl PinnedMetadataRoot {
+    /// Whether the complete requested path existed and is pinned through its leaf.
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.exists
+    }
+
+    /// Stable volume/file identity of the pinned leaf when `exists()` is true.
+    #[must_use]
+    pub fn identity(&self) -> Option<PinnedRootIdentity> {
+        self.identity
+    }
+}
+
 pub(super) fn valid_metadata_root(path: &Path) -> bool {
-    if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    {
+    pin_metadata_root(path, false).is_some()
+}
+
+pub(super) fn valid_metadata_root_allow_missing(path: &Path) -> bool {
+    pin_metadata_root(path, true).is_some()
+}
+
+fn path_requires_directory(path: &Path) -> bool {
+    if path.file_name().is_none() {
         return false;
     }
-    split_absolute_path_allow_root(path)
-        .and_then(|(anchor, components)| {
-            open_anchor(&anchor).ok().and_then(|mut root| {
-                for component in components {
-                    root = open_relative(&root, &component, EntryKind::Directory)
-                        .or_else(|()| open_relative(&root, &component, EntryKind::File))
-                        .ok()?;
-                }
-                Some(root)
-            })
-        })
-        .is_some()
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let is_sep = |unit: u16| unit == b'\\' as u16 || unit == b'/' as u16;
+    units.last().copied().is_some_and(is_sep)
+        || (units.len() >= 2
+            && units[units.len() - 1] == b'.' as u16
+            && is_sep(units[units.len() - 2]))
+}
+
+pub(super) fn pin_metadata_root(path: &Path, allow_missing: bool) -> Option<PinnedMetadataRoot> {
+    if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    {
+        return None;
+    }
+    let require_directory = path_requires_directory(path);
+    let (anchor, components) = split_absolute_path_allow_root(path)?;
+    let root = open_anchor(&anchor).ok()?;
+    let mut handles = Vec::with_capacity(components.len() + 1);
+    handles.push(root);
+    let mut leaf_shared_delete_fallback = false;
+    let total = components.len();
+    for (index, component) in components.into_iter().enumerate() {
+        let is_last = index + 1 == total;
+        let parent = handles.last()?;
+        match open_relative_step(parent, &component, is_last) {
+            StepOpen::Opened(next, EntryInfo::Directory, false) => handles.push(next),
+            StepOpen::Opened(next, EntryInfo::File(_), used_fallback)
+                if is_last && !require_directory =>
+            {
+                leaf_shared_delete_fallback = used_fallback;
+                handles.push(next);
+            }
+            StepOpen::Opened(_, _, _) => return None,
+            StepOpen::NotFound if allow_missing => {
+                return Some(PinnedMetadataRoot {
+                    _handles: handles,
+                    exists: false,
+                    identity: None,
+                });
+            }
+            StepOpen::NotFound | StepOpen::Rejected => return None,
+        }
+    }
+    let identity = handle_root_identity(handles.last()?).ok();
+    if leaf_shared_delete_fallback && identity.is_none() {
+        return None;
+    }
+    Some(PinnedMetadataRoot {
+        _handles: handles,
+        exists: true,
+        identity,
+    })
+}
+
+enum StepOpen {
+    Opened(OwnedHandle, EntryInfo, bool),
+    NotFound,
+    Rejected,
+}
+
+fn open_relative_step(parent: &OwnedHandle, name: &OsStr, is_last: bool) -> StepOpen {
+    if !valid_relative_name(name) {
+        return StepOpen::Rejected;
+    }
+    let mut wide = name.encode_wide().collect::<Vec<_>>();
+    let Ok(byte_length) = wide.len().checked_mul(size_of::<u16>()).ok_or(()) else {
+        return StepOpen::Rejected;
+    };
+    let Ok(length) = u16::try_from(byte_length) else {
+        return StepOpen::Rejected;
+    };
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let Ok(attr_len) = u32::try_from(size_of::<OBJECT_ATTRIBUTES>()) else {
+        return StepOpen::Rejected;
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: attr_len,
+        RootDirectory: parent.0,
+        ObjectName: &raw const object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let base_options =
+        FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT;
+    if !is_last {
+        let mut status = IO_STATUS_BLOCK::default();
+        let mut handle = INVALID_HANDLE_VALUE;
+        // Intermediate components must be directories and only need FILE_TRAVERSE (never
+        // FILE_LIST_DIRECTORY). Omitting FILE_SHARE_DELETE delete-pins every validated ancestor.
+        // SAFETY: Parent handle stays valid; object_name is a single validated UTF-16 component;
+        // FILE_OPEN_REPARSE_POINT prevents traversing any intermediate reparse point or redirection.
+        let result = unsafe {
+            NtCreateFile(
+                &raw mut handle,
+                FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+                &raw const attributes,
+                &raw mut status,
+                ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_OPEN,
+                base_options | FILE_DIRECTORY_FILE,
+                ptr::null(),
+                0,
+            )
+        };
+        if result == STATUS_OBJECT_NAME_NOT_FOUND {
+            return StepOpen::NotFound;
+        }
+        if result < 0 {
+            return StepOpen::Rejected;
+        }
+        let Ok(handle) = OwnedHandle::new(handle) else {
+            return StepOpen::Rejected;
+        };
+        return match entry_info(&handle) {
+            Ok(info @ EntryInfo::Directory) => StepOpen::Opened(handle, info, false),
+            _ => StepOpen::Rejected,
+        };
+    }
+
+    // For the final component, first probe attributes without requesting FILE_EXECUTE or
+    // FILE_LIST_DIRECTORY so neither traverse-only directories nor non-executable files fail ACL
+    // checks before we know the object type.
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut probe_raw = INVALID_HANDLE_VALUE;
+    // SAFETY: Same validated single-component OBJECT_ATTRIBUTES with attribute-only access.
+    let probe_result = unsafe {
+        NtCreateFile(
+            &raw mut probe_raw,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &raw const attributes,
+            &raw mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            base_options,
+            ptr::null(),
+            0,
+        )
+    };
+    if probe_result == STATUS_OBJECT_NAME_NOT_FOUND {
+        return StepOpen::NotFound;
+    }
+    if probe_result < 0 {
+        return StepOpen::Rejected;
+    }
+    let Ok(probe) = OwnedHandle::new(probe_raw) else {
+        return StepOpen::Rejected;
+    };
+    let Ok(probe_info) = entry_info(&probe) else {
+        return StepOpen::Rejected;
+    };
+    match probe_info {
+        EntryInfo::Directory => {
+            drop(probe);
+            let mut handle = INVALID_HANDLE_VALUE;
+            status = IO_STATUS_BLOCK::default();
+            // Pin directory roots with FILE_TRAVERSE (never FILE_LIST_DIRECTORY) and no
+            // FILE_SHARE_DELETE so search-only saved-binding roots still pin cleanly.
+            // SAFETY: Same validated single-component OBJECT_ATTRIBUTES; directory-only open.
+            let result = unsafe {
+                NtCreateFile(
+                    &raw mut handle,
+                    FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+                    &raw const attributes,
+                    &raw mut status,
+                    ptr::null(),
+                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    FILE_OPEN,
+                    base_options | FILE_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                )
+            };
+            if result == STATUS_OBJECT_NAME_NOT_FOUND {
+                return StepOpen::NotFound;
+            }
+            if result < 0 {
+                return StepOpen::Rejected;
+            }
+            let Ok(dir) = OwnedHandle::new(handle) else {
+                return StepOpen::Rejected;
+            };
+            match entry_info(&dir) {
+                Ok(info @ EntryInfo::Directory) => StepOpen::Opened(dir, info, false),
+                _ => StepOpen::Rejected,
+            }
+        }
+        EntryInfo::File(_) => {
+            let mut handle = INVALID_HANDLE_VALUE;
+            status = IO_STATUS_BLOCK::default();
+            // Pin regular-file leaves with FILE_READ_DATA (never FILE_EXECUTE) and no
+            // FILE_SHARE_DELETE. Keeping `probe` open does not conflict because attribute-only
+            // handles acquire no read/write/delete share-access bits.
+            // SAFETY: Same validated single-component OBJECT_ATTRIBUTES; non-directory open.
+            let result = unsafe {
+                NtCreateFile(
+                    &raw mut handle,
+                    FILE_READ_ATTRIBUTES | FILE_READ_DATA | SYNCHRONIZE,
+                    &raw const attributes,
+                    &raw mut status,
+                    ptr::null(),
+                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    FILE_OPEN,
+                    base_options | FILE_NON_DIRECTORY_FILE,
+                    ptr::null(),
+                    0,
+                )
+            };
+            if result == STATUS_OBJECT_NAME_NOT_FOUND {
+                return StepOpen::NotFound;
+            }
+            if matches!(result, STATUS_SHARING_VIOLATION | STATUS_ACCESS_DENIED) {
+                // Exclusively-opened or metadata-only regular files still expose attributes;
+                // retain the verified attribute-only `probe` handle and require identity matching
+                // downstream so any rename/replacement after validation is rejected before scanning
+                // or measurement.
+                return StepOpen::Opened(probe, probe_info, true);
+            }
+            if result < 0 {
+                return StepOpen::Rejected;
+            }
+            drop(probe);
+            let Ok(file) = OwnedHandle::new(handle) else {
+                return StepOpen::Rejected;
+            };
+            match entry_info(&file) {
+                Ok(info @ EntryInfo::File(_)) => StepOpen::Opened(file, info, false),
+                _ => StepOpen::Rejected,
+            }
+        }
+    }
+}
+
+fn handle_root_identity(handle: &OwnedHandle) -> Result<PinnedRootIdentity, ()> {
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: Output pointer points to a valid writable `FILE_ID_INFO` for this synchronous call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileIdInfo,
+            (&raw mut id).cast(),
+            u32::try_from(size_of::<FILE_ID_INFO>()).map_err(|_| ())?,
+        )
+    } == 0
+    {
+        return Err(());
+    }
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: Output pointer points to a valid writable `FILE_BASIC_INFO` for this synchronous call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            u32::try_from(size_of::<FILE_BASIC_INFO>()).map_err(|_| ())?,
+        )
+    } == 0
+    {
+        return Err(());
+    }
+    Ok(PinnedRootIdentity {
+        device: id.VolumeSerialNumber,
+        inode: u64::from_le_bytes(id.FileId.Identifier[..8].try_into().map_err(|_| ())?),
+        high: u64::from_le_bytes(id.FileId.Identifier[8..].try_into().map_err(|_| ())?),
+        birth: u64::try_from(basic.CreationTime).ok(),
+    })
 }
 
 fn open_child(parent: &OwnedHandle, name: &OsStr) -> Result<(OwnedHandle, EntryInfo), ()> {
@@ -806,5 +1136,101 @@ mod tests {
             identify_file(&root, &root.join("linked/manifest.toml")),
             Err(ReadonlyFileError::Ineligible)
         );
+    }
+
+    #[test]
+    fn pin_metadata_root_pins_files_without_execute_and_blocks_rename_while_held() {
+        let temporary = tempfile::tempdir().expect("临时目录");
+        let dir = temporary.path().join("pinned-dir");
+        std::fs::create_dir(&dir).expect("测试目录");
+        let file = dir.join("leaf.log");
+        std::fs::write(&file, b"hello").expect("测试文件");
+        let dir = std::fs::canonicalize(dir).expect("规范路径");
+        let file = dir.join("leaf.log");
+
+        let pinned = pin_metadata_root(&file, false).expect("固定普通文件根");
+        assert!(pinned.exists());
+        let renamed_file = dir.join("renamed-leaf.log");
+        assert!(
+            std::fs::rename(&file, &renamed_file).is_err(),
+            "held leaf handle must prevent leaf file rename while scanning"
+        );
+        let renamed_dir = temporary.path().join("renamed-dir");
+        assert!(
+            std::fs::rename(&dir, &renamed_dir).is_err(),
+            "held ancestor handle must prevent directory rename while scanning"
+        );
+        drop(pinned);
+
+        let pinned_dir = pin_metadata_root(&dir, false).expect("固定目录根");
+        assert!(pinned_dir.exists());
+        assert!(
+            std::fs::rename(&dir, &renamed_dir).is_err(),
+            "held leaf directory handle must prevent directory root rename while scanning"
+        );
+        drop(pinned_dir);
+
+        std::fs::rename(&file, &renamed_file).expect("释放固定句柄后允许重命名叶文件");
+        std::fs::rename(&dir, &renamed_dir).expect("释放固定句柄后允许重命名目录");
+
+        let missing = renamed_dir.join("absent").join("leaf");
+        assert!(pin_metadata_root(&missing, false).is_none());
+        let missing_pin = pin_metadata_root(&missing, true).expect("允许缺失可选后缀");
+        assert!(!missing_pin.exists());
+        assert!(missing_pin.identity().is_none());
+    }
+
+    #[test]
+    fn exclusive_file_pin_captures_identity_and_measure_verified_rejects_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temporary = tempfile::tempdir().expect("临时目录");
+        let dir = temporary.path().join("exclusive-dir");
+        std::fs::create_dir(&dir).expect("测试目录");
+        let file = dir.join("locked.dat");
+        std::fs::write(&file, b"original-payload").expect("测试文件");
+        let dir = std::fs::canonicalize(dir).expect("规范路径");
+        let file = dir.join("locked.dat");
+
+        // Hold the file exclusively (no read/write sharing, allow delete/rename by holder).
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(&file)
+            .expect("独占打开文件");
+        let pinned = pin_metadata_root(&file, false).expect("独占文件应回退到属性句柄并记录身份");
+        assert!(pinned.exists());
+        let pinned_id = pinned.identity().expect("必须记录稳定文件身份");
+
+        // Matching identity measures the locked file cleanly.
+        let matching = measure_verified(
+            std::slice::from_ref(&file),
+            &[Some(pinned_id)],
+            100,
+            4,
+            || false,
+        );
+        assert_eq!(matching.accessible_roots, 1);
+        assert_eq!(matching.logical_bytes, 16);
+
+        // Simulate renaming the file away and replacing the path with a directory before measurement.
+        let moved = dir.join("moved-locked.dat");
+        std::fs::rename(&file, &moved).expect("带 delete 共享的独占文件可被重命名");
+        drop(exclusive);
+        std::fs::create_dir(&file).expect("用同名目录替换");
+        std::fs::write(file.join("secret.txt"), b"should-not-be-measured").expect("替换目录文件");
+
+        let replaced = measure_verified(
+            std::slice::from_ref(&file),
+            &[Some(pinned_id)],
+            100,
+            4,
+            || false,
+        );
+        assert_eq!(replaced.accessible_roots, 0);
+        assert_eq!(replaced.logical_bytes, 0);
+        assert_eq!(replaced.skipped_entries, 1);
+        drop(pinned);
     }
 }

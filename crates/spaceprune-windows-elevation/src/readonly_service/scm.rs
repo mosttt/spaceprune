@@ -8,37 +8,158 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
-        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, WAIT_ABANDONED, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        ERROR_ALREADY_EXISTS, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, GetLastError, HANDLE, LocalFree,
+        WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        CreateWellKnownSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+        WinBuiltinAdministratorsSid,
     },
     Storage::FileSystem::DELETE,
     System::{
         Services::*,
-        Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+        Threading::{
+            AddSIDToBoundaryDescriptor, ClosePrivateNamespace, CreateBoundaryDescriptorW,
+            CreateMutexW, CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenPrivateNamespaceW,
+            ReleaseMutex, WaitForSingleObject,
+        },
     },
 };
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-struct LifecycleLock(OwnedHandle);
+struct AdminSecurityDescriptor(PSECURITY_DESCRIPTOR);
+impl AdminSecurityDescriptor {
+    fn new() -> Result<Self, ElevationError> {
+        let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        let mut sd = ptr::null_mut();
+        // SAFETY: Valid NUL-terminated SDDL string; allocated descriptor is freed via LocalFree.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(ElevationError::Unavailable);
+        }
+        Ok(Self(sd))
+    }
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+impl Drop for AdminSecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: Descriptor was allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+struct AdminNamespace {
+    boundary: HANDLE,
+    namespace: HANDLE,
+}
+impl AdminNamespace {
+    fn open(attributes: &SECURITY_ATTRIBUTES) -> Result<Self, ElevationError> {
+        // Bind the private namespace to Builtin Administrators so no unprivileged local process
+        // can pre-create or squat on the lifecycle mutex.
+        let mut boundary = unsafe {
+            CreateBoundaryDescriptorW(wide("SpacePrune.ReadonlyService.AdminBoundary").as_ptr(), 0)
+        };
+        if boundary.is_null() {
+            return Err(ElevationError::Unavailable);
+        }
+        let mut sid = [0_u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut sid_size = sid.len() as u32;
+        // SAFETY: `sid` has SECURITY_MAX_SID_SIZE capacity and `boundary` is valid.
+        if unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                ptr::null_mut(),
+                sid.as_mut_ptr().cast(),
+                &raw mut sid_size,
+            )
+        } == 0
+            || unsafe { AddSIDToBoundaryDescriptor(&raw mut boundary, sid.as_mut_ptr().cast()) }
+                == 0
+        {
+            unsafe {
+                DeleteBoundaryDescriptor(boundary);
+            }
+            return Err(ElevationError::Unavailable);
+        }
+        let alias = wide("SpacePruneAdmin");
+        // SAFETY: `attributes`, `boundary`, and `alias` remain valid for the duration of the call.
+        let mut namespace =
+            unsafe { CreatePrivateNamespaceW(attributes, boundary, alias.as_ptr()) };
+        if namespace.is_null() {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ALREADY_EXISTS {
+                // SAFETY: Opens the existing administrator-bounded private namespace.
+                namespace = unsafe { OpenPrivateNamespaceW(boundary, alias.as_ptr()) };
+            }
+        }
+        if namespace.is_null() {
+            unsafe {
+                DeleteBoundaryDescriptor(boundary);
+            }
+            return Err(ElevationError::Unavailable);
+        }
+        Ok(Self {
+            boundary,
+            namespace,
+        })
+    }
+}
+impl Drop for AdminNamespace {
+    fn drop(&mut self) {
+        // SAFETY: Namespace handle is closed before deleting its boundary descriptor.
+        unsafe {
+            ClosePrivateNamespace(self.namespace, 0);
+            DeleteBoundaryDescriptor(self.boundary);
+        }
+    }
+}
+
+struct LifecycleLock {
+    mutex: OwnedHandle,
+    _namespace: AdminNamespace,
+}
 impl LifecycleLock {
     fn acquire() -> Result<Self, ElevationError> {
-        // SAFETY: The local name is terminated and the returned handle is owned.
+        let descriptor = AdminSecurityDescriptor::new()?;
+        let attributes = descriptor.attributes();
+        let namespace = AdminNamespace::open(&attributes)?;
+        // SAFETY: Admin-only namespace and descriptor remain live; returned handle is owned.
         let raw = unsafe {
             CreateMutexW(
-                ptr::null(),
+                &raw const attributes,
                 0,
-                wide(r"Global\SpacePrune.ReadonlyService.Lifecycle").as_ptr(),
+                wide(r"SpacePruneAdmin\ReadonlyService.Lifecycle").as_ptr(),
             )
         };
         if raw.is_null() {
             return Err(ElevationError::Unavailable);
         }
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mutex = unsafe { OwnedHandle::from_raw_handle(raw) };
         // SAFETY: The handle stays live until after the wait and any subsequent release.
         match unsafe { WaitForSingleObject(raw, 30_000) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self {
+                mutex,
+                _namespace: namespace,
+            }),
             WAIT_TIMEOUT => Err(ElevationError::TimedOut),
             _ => Err(ElevationError::Unavailable),
         }
@@ -48,7 +169,7 @@ impl Drop for LifecycleLock {
     fn drop(&mut self) {
         // SAFETY: Only a successful wait on the calling thread constructs this guard.
         unsafe {
-            ReleaseMutex(self.0.as_raw_handle());
+            ReleaseMutex(self.mutex.as_raw_handle());
         }
     }
 }
@@ -436,16 +557,18 @@ pub fn install_readonly_service(
             {
                 return Err(ElevationError::TimedOut);
             }
-            if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32)
-                || !service
-                    .configured_binary()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| same_path(&p, helper.path()))
-                || !read_readonly_service_config().is_some_and(|(sid, path)| {
-                    sid == authorized_user_sid && same_path(&path, helper.path())
-                })
-            {
+            if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+                return Err(ElevationError::Unavailable);
+            }
+            // A concurrent SCM start could have loaded the previous account SID before registry::save.
+            // Force a clean stop and restart so the running process is guaranteed to load the new SID.
+            service.stop()?;
+            if let Err(retry) = service.start() {
+                if retry.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_SERVICE_REQUEST_TIMEOUT as i32)
+                {
+                    return Err(ElevationError::TimedOut);
+                }
                 return Err(ElevationError::Unavailable);
             }
         }

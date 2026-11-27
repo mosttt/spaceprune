@@ -68,7 +68,355 @@ fn open_child(parent: &File, name: &OsStr, access: u32) -> io::Result<File> {
     open_child_shared(parent, name, access, FILE_SHARE_READ | FILE_SHARE_WRITE)
 }
 
+pub(super) enum OpenedRoot {
+    Directory(File),
+    NonDirectory {
+        parent: File,
+        name: OsString,
+        handle: File,
+    },
+}
+
+fn reject_embedded_nul(path: &Path) -> io::Result<()> {
+    if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return Err(boundary());
+    }
+    Ok(())
+}
+
+fn extended_wide_null(path: &Path) -> io::Result<Vec<u16>> {
+    reject_embedded_nul(path)?;
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Ok(path.as_os_str().encode_wide().chain(Some(0)).collect());
+    };
+    let head: Option<OsString> = match prefix.kind() {
+        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => None,
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            if components.next() != Some(Component::RootDir) {
+                None
+            } else {
+                Some(OsString::from(format!(r"\\?\{}:\", letter as char)))
+            }
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            if components.next() != Some(Component::RootDir) {
+                None
+            } else {
+                let mut value = OsString::from(r"\\?\UNC\");
+                value.push(server);
+                value.push(r"\");
+                value.push(share);
+                value.push(r"\");
+                Some(value)
+            }
+        }
+    };
+    let Some(mut extended) = head else {
+        return Ok(path.as_os_str().encode_wide().chain(Some(0)).collect());
+    };
+    let mut first = true;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Ok(path.as_os_str().encode_wide().chain(Some(0)).collect());
+        };
+        if !first {
+            extended.push(r"\");
+        }
+        extended.push(name);
+        first = false;
+    }
+    Ok(extended.encode_wide().chain(Some(0)).collect())
+}
+
+fn path_requires_directory(path: &Path) -> bool {
+    if path.file_name().is_none() {
+        return false;
+    }
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let is_sep = |unit: u16| unit == b'\\' as u16 || unit == b'/' as u16;
+    units.last().copied().is_some_and(is_sep)
+        || (units.len() >= 2
+            && units[units.len() - 1] == b'.' as u16
+            && is_sep(units[units.len() - 2]))
+}
+
+pub(super) fn open_path_directory_no_follow(
+    path: &Path,
+    list_root: bool,
+) -> io::Result<OpenedRoot> {
+    let require_directory = path_requires_directory(path);
+    let wide = extended_wide_null(path)?;
+    // SAFETY: NUL-checked and NUL-terminated path buffer stays valid; FILE_FLAG_OPEN_REPARSE_POINT
+    // prevents following a reparse point at the leaf, and FILE_READ_ATTRIBUTES never requires execute.
+    let probe = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if probe == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let probe = unsafe { File::from_raw_handle(probe) };
+    let flags = attributes(&probe)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        if require_directory {
+            return Err(io::Error::from_raw_os_error(267));
+        }
+        let parent_path = path.parent().ok_or_else(boundary)?;
+        let name = path.file_name().ok_or_else(boundary)?.to_owned();
+        if !valid_name(&name) {
+            return Err(boundary());
+        }
+        let parent_wide = if parent_path.as_os_str().is_empty() {
+            extended_wide_null(Path::new("."))?
+        } else {
+            extended_wide_null(parent_path)?
+        };
+        // SAFETY: Parent path comes from NUL-checked `path`; opened without following a leaf reparse point.
+        let parent = unsafe {
+            CreateFileW(
+                parent_wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if parent == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let parent = unsafe { File::from_raw_handle(parent) };
+        let child = open_child_stat(&parent, &name)?;
+        return Ok(OpenedRoot::NonDirectory {
+            parent,
+            name,
+            handle: child,
+        });
+    }
+    drop(probe);
+    let access = if list_root {
+        FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE
+    } else {
+        FILE_READ_ATTRIBUTES | FILE_TRAVERSE
+    };
+    // SAFETY: Reopen as a pinned directory handle without FILE_SHARE_DELETE and without
+    // following reparse points, then re-verify attributes on the held handle.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let dir = unsafe { File::from_raw_handle(handle) };
+    let flags = attributes(&dir)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(boundary());
+    }
+    Ok(OpenedRoot::Directory(dir))
+}
+
+pub(super) fn open_path_strict_no_follow(path: &Path, list_root: bool) -> io::Result<OpenedRoot> {
+    reject_embedded_nul(path)?;
+    let require_directory = path_requires_directory(path);
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(boundary());
+    };
+    if !matches!(
+        prefix.kind(),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)
+    ) || components.next() != Some(Component::RootDir)
+    {
+        return Err(boundary());
+    }
+    let mut anchor = PathBuf::from(prefix.as_os_str());
+    anchor.push(Path::new(r"\"));
+    let names = components
+        .map(|component| match component {
+            Component::Normal(name) if valid_name(name) => Ok(name.to_owned()),
+            _ => Err(boundary()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let anchor_wide: Vec<u16> = anchor.as_os_str().encode_wide().chain(Some(0)).collect();
+    let anchor_access = if names.is_empty() && list_root {
+        FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE
+    } else {
+        FILE_READ_ATTRIBUTES | FILE_TRAVERSE
+    };
+    // SAFETY: Anchor is a validated volume root; all subsequent components open relative to handles.
+    let raw = unsafe {
+        CreateFileW(
+            anchor_wide.as_ptr(),
+            anchor_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut current = unsafe { File::from_raw_handle(raw) };
+    let flags = attributes(&current)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(boundary());
+    }
+    let Some((last, parents)) = names.split_last() else {
+        return Ok(OpenedRoot::Directory(current));
+    };
+    for part in parents {
+        let next = open_child_with_options(
+            &current,
+            part,
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE,
+        )?;
+        let flags = attributes(&next)?;
+        if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(boundary());
+        }
+        current = next;
+    }
+    let probe = open_child_stat(&current, last)?;
+    let flags = attributes(&probe)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        if require_directory {
+            return Err(io::Error::from_raw_os_error(267));
+        }
+        return Ok(OpenedRoot::NonDirectory {
+            parent: current,
+            name: last.clone(),
+            handle: probe,
+        });
+    }
+    drop(probe);
+    let leaf_dir = if list_root {
+        open_child_directory_no_follow(&current, last)?
+    } else {
+        open_child_directory_search_only(&current, last)?
+    };
+    match leaf_dir {
+        Some(dir) => Ok(OpenedRoot::Directory(dir)),
+        None => {
+            if require_directory {
+                return Err(io::Error::from_raw_os_error(267));
+            }
+            let handle = open_child_stat(&current, last)?;
+            Ok(OpenedRoot::NonDirectory {
+                parent: current,
+                name: last.clone(),
+                handle,
+            })
+        }
+    }
+}
+
+pub(super) fn open_child_directory_search_only(
+    parent: &File,
+    name: &OsStr,
+) -> io::Result<Option<File>> {
+    if !valid_name(name) {
+        return Err(boundary());
+    }
+    let probe = open_child_stat(parent, name)?;
+    let flags = attributes(&probe)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Ok(None);
+    }
+    drop(probe);
+    let dir = match open_child_with_options(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE,
+    ) {
+        Ok(dir) => dir,
+        Err(error) if error.raw_os_error() == Some(267) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let flags = attributes(&dir)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Ok(None);
+    }
+    Ok(Some(dir))
+}
+
+pub(super) fn open_child_stat(parent: &File, name: &OsStr) -> io::Result<File> {
+    if !valid_name(name) {
+        return Err(boundary());
+    }
+    open_child_shared(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+pub(super) fn open_child_directory_no_follow(
+    parent: &File,
+    name: &OsStr,
+) -> io::Result<Option<File>> {
+    if !valid_name(name) {
+        return Err(boundary());
+    }
+    let probe = open_child_stat(parent, name)?;
+    let flags = attributes(&probe)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Ok(None);
+    }
+    drop(probe);
+    let dir = match open_child_with_options(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE,
+    ) {
+        Ok(dir) => dir,
+        // Concurrent replacement with a non-directory maps STATUS_NOT_A_DIRECTORY -> ERROR_DIRECTORY.
+        Err(error) if error.raw_os_error() == Some(267) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let flags = attributes(&dir)?;
+    if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Ok(None);
+    }
+    Ok(Some(dir))
+}
+
 fn open_child_shared(parent: &File, name: &OsStr, access: u32, sharing: u32) -> io::Result<File> {
+    open_child_with_options(parent, name, access, sharing, 0)
+}
+
+fn open_child_with_options(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    sharing: u32,
+    extra_options: u32,
+) -> io::Result<File> {
     let mut name = name.encode_wide().collect::<Vec<_>>();
     let length =
         u16::try_from(name.len().checked_mul(2).ok_or_else(boundary)?).map_err(|_| boundary())?;
@@ -99,7 +447,10 @@ fn open_child_shared(parent: &File, name: &OsStr, access: u32, sharing: u32) -> 
             FILE_ATTRIBUTE_NORMAL,
             sharing,
             FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_OPEN_REPARSE_POINT
+                | FILE_OPEN_FOR_BACKUP_INTENT
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | extra_options,
             ptr::null(),
             0,
         )

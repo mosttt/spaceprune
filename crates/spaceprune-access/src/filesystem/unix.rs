@@ -525,3 +525,417 @@ fn remove_captured(
         Err(error) => Err(error.into()),
     }
 }
+
+fn birth_time(parent: &OwnedFd, name: &OsStr, empty: bool) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let flags = if empty {
+            AtFlags::EMPTY_PATH
+        } else {
+            AtFlags::SYMLINK_NOFOLLOW
+        };
+        let metadata =
+            rustix::fs::statx(parent, name, flags, rustix::fs::StatxFlags::BTIME).ok()?;
+        if metadata.stx_mask & rustix::fs::StatxFlags::BTIME.bits() == 0 {
+            return None;
+        }
+        u64::try_from(metadata.stx_btime.tv_sec)
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+            .and_then(|nanoseconds| nanoseconds.checked_add(metadata.stx_btime.tv_nsec.into()))
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let metadata = if empty {
+            fstat(parent).ok()?
+        } else {
+            statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?
+        };
+        u64::try_from(metadata.st_birthtime)
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+            .and_then(|nanoseconds| nanoseconds.checked_add(metadata.st_birthtime_nsec as u64))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    {
+        let _ = (parent, name, empty);
+        None
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_to_entry(stat: &Stat, birth: Option<u64>) -> super::NoFollowEntryStat {
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    let is_dir = kind == FileType::Directory;
+    let is_file = kind == FileType::RegularFile;
+    let logical_bytes = if is_dir {
+        0
+    } else {
+        u64::try_from(stat.st_size).unwrap_or(0)
+    };
+    super::NoFollowEntryStat {
+        identity: FileIdentity {
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+            high: 0,
+            birth,
+        },
+        is_dir,
+        is_file,
+        logical_bytes,
+        modified_unix: u64::try_from(stat.st_mtime).ok(),
+    }
+}
+
+fn open_search_dir(
+    base: impl rustix::fd::AsFd,
+    path: impl AsRef<OsStr>,
+    nofollow: bool,
+) -> rustix::io::Result<OwnedFd> {
+    let path = path.as_ref();
+    let extra = if nofollow {
+        OFlags::NOFOLLOW
+    } else {
+        OFlags::empty()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        openat(
+            base.as_fd(),
+            path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | extra,
+            Mode::empty(),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let search_flags = OFlags::from_bits_retain(libc::O_SEARCH as u32)
+            | OFlags::DIRECTORY
+            | OFlags::CLOEXEC
+            | extra;
+        match openat(base.as_fd(), path, search_flags, Mode::empty()) {
+            Ok(fd) => Ok(fd),
+            Err(
+                rustix::io::Errno::INVAL | rustix::io::Errno::NOTSUP | rustix::io::Errno::OPNOTSUPP,
+            ) => openat(
+                base.as_fd(),
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | extra,
+                Mode::empty(),
+            ),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        openat(
+            base.as_fd(),
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | extra,
+            Mode::empty(),
+        )
+    }
+}
+
+fn path_requires_directory(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+}
+
+pub(super) struct NoFollowDir(OwnedFd);
+
+impl NoFollowDir {
+    fn open_leaf(
+        parent: OwnedFd,
+        name: &OsStr,
+        list_root: bool,
+        require_directory: bool,
+    ) -> io::Result<super::NoFollowRoot> {
+        let meta = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let birth = birth_time(&parent, name, false);
+        let entry = stat_to_entry(&meta, birth);
+        if !entry.is_dir {
+            if require_directory {
+                let errno = if FileType::from_raw_mode(meta.st_mode) == FileType::Symlink {
+                    rustix::io::Errno::LOOP
+                } else {
+                    rustix::io::Errno::NOTDIR
+                };
+                return Err(errno.into());
+            }
+            return Ok(super::NoFollowRoot::NonDirectory {
+                parent: super::NoFollowDirectory {
+                    inner: Self(parent),
+                },
+                name: name.to_owned(),
+                stat: entry,
+            });
+        }
+        let opened = if list_root {
+            openat(
+                &parent,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        } else {
+            open_search_dir(&parent, name, true)
+        };
+        match opened {
+            Ok(fd) => {
+                let dir = Self(fd);
+                let id = dir.identity()?;
+                Ok(super::NoFollowRoot::Directory(
+                    super::NoFollowDirectory { inner: dir },
+                    id,
+                ))
+            }
+            Err(error @ (rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)) => {
+                if require_directory {
+                    return Err(error.into());
+                }
+                let meta = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                let birth = birth_time(&parent, name, false);
+                Ok(super::NoFollowRoot::NonDirectory {
+                    parent: super::NoFollowDirectory {
+                        inner: Self(parent),
+                    },
+                    name: name.to_owned(),
+                    stat: stat_to_entry(&meta, birth),
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn open(path: &Path, list_root: bool) -> io::Result<super::NoFollowRoot> {
+        let require_directory = path_requires_directory(path);
+        if let Some(name) = path.file_name() {
+            let parent_path = path.parent().unwrap_or_else(|| Path::new(""));
+            let parent = if parent_path.as_os_str().is_empty() {
+                open_search_dir(CWD, ".", false)?
+            } else {
+                open_search_dir(CWD, parent_path, false)?
+            };
+            return Self::open_leaf(parent, name, list_root, require_directory);
+        }
+        let fd = if list_root {
+            openat(
+                CWD,
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+        } else {
+            open_search_dir(CWD, path, true)?
+        };
+        let dir = Self(fd);
+        let id = dir.identity()?;
+        Ok(super::NoFollowRoot::Directory(
+            super::NoFollowDirectory { inner: dir },
+            id,
+        ))
+    }
+
+    pub(super) fn open_strict(path: &Path, list_root: bool) -> io::Result<super::NoFollowRoot> {
+        if !path.is_absolute() {
+            return Err(boundary());
+        }
+        let require_directory = path_requires_directory(path);
+        let mut names = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => names.push(name),
+                _ => return Err(boundary()),
+            }
+        }
+        let mut current = open_search_dir(CWD, "/", false)?;
+        let Some((last, parents)) = names.split_last() else {
+            let root_fd = if list_root {
+                openat(
+                    CWD,
+                    "/",
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?
+            } else {
+                current
+            };
+            let dir = Self(root_fd);
+            let id = dir.identity()?;
+            return Ok(super::NoFollowRoot::Directory(
+                super::NoFollowDirectory { inner: dir },
+                id,
+            ));
+        };
+        for &part in parents {
+            current = open_search_dir(&current, part, true).map_err(|error| match error {
+                rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP => {
+                    crate::error::failure_with_cause(
+                        IoFailureKind::BoundaryViolation,
+                        messages::text("native.directory_boundary_changed"),
+                        &error.into(),
+                    )
+                }
+                error => error.into(),
+            })?;
+        }
+        Self::open_leaf(current, last, list_root, require_directory)
+    }
+
+    pub(super) fn pin_strict_unix(
+        path: &Path,
+        allow_missing: bool,
+    ) -> io::Result<Option<(super::PinnedUnixRoot, FileIdentity)>> {
+        if !path.is_absolute() {
+            return Err(boundary());
+        }
+        let require_directory = path_requires_directory(path);
+        let mut names = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => names.push(name),
+                _ => return Err(boundary()),
+            }
+        }
+        let mut current = open_search_dir(CWD, "/", false)?;
+        let Some((last, parents)) = names.split_last() else {
+            let dir = Self(current);
+            let id = dir.identity()?;
+            return Ok(Some((super::PinnedUnixRoot { _fd: dir.0 }, id)));
+        };
+        for &part in parents {
+            match open_search_dir(&current, part, true) {
+                Ok(next) => current = next,
+                Err(rustix::io::Errno::NOENT) if allow_missing => return Ok(None),
+                Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                    return Err(boundary());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match Self::open_leaf(current, last, false, require_directory) {
+            Ok(root) => {
+                let (id, fd) = match root {
+                    super::NoFollowRoot::Directory(dir, id) => (id, dir.inner.0),
+                    super::NoFollowRoot::NonDirectory { parent, name, stat } => {
+                        if !stat.is_file {
+                            return Err(boundary());
+                        }
+                        #[cfg(target_os = "linux")]
+                        let leaf_flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                        #[cfg(target_os = "macos")]
+                        let leaf_flags = OFlags::from_bits_retain(libc::O_EVTONLY as u32)
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC;
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        let leaf_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                        let leaf_fd = openat(&parent.inner.0, name, leaf_flags, Mode::empty())?;
+                        let leaf_meta = fstat(&leaf_fd)?;
+                        if !matches(&stat.identity, &leaf_meta)
+                            || FileType::from_raw_mode(leaf_meta.st_mode) != FileType::RegularFile
+                        {
+                            return Err(changed());
+                        }
+                        (stat.identity, leaf_fd)
+                    }
+                };
+                Ok(Some((super::PinnedUnixRoot { _fd: fd }, id)))
+            }
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn identity(&self) -> io::Result<FileIdentity> {
+        let meta = fstat(&self.0)?;
+        let birth = birth_time(&self.0, OsStr::new(""), true);
+        Ok(stat_to_entry(&meta, birth).identity)
+    }
+
+    pub(super) fn modified_unix(&self) -> io::Result<Option<u64>> {
+        let meta = fstat(&self.0)?;
+        Ok(u64::try_from(meta.st_mtime).ok())
+    }
+
+    pub(super) fn stat_child(&self, name: &OsStr) -> io::Result<super::NoFollowEntryStat> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.as_bytes().iter().any(|&b| b == 0 || b == b'/')
+        {
+            return Err(boundary());
+        }
+        let meta = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let birth = birth_time(&self.0, name, false);
+        Ok(stat_to_entry(&meta, birth))
+    }
+
+    pub(super) fn open_child(&self, name: &OsStr) -> io::Result<Option<Self>> {
+        self.open_child_mode(name, true)
+    }
+
+    pub(super) fn open_child_traverse(&self, name: &OsStr) -> io::Result<Option<Self>> {
+        self.open_child_mode(name, false)
+    }
+
+    fn open_child_mode(&self, name: &OsStr, list: bool) -> io::Result<Option<Self>> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.as_bytes().iter().any(|&b| b == 0 || b == b'/')
+        {
+            return Err(boundary());
+        }
+        let meta = statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(meta.st_mode) != FileType::Directory {
+            return Ok(None);
+        }
+        let opened = if list {
+            openat(
+                &self.0,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        } else {
+            open_search_dir(&self.0, name, true)
+        };
+        match opened {
+            Ok(fd) => Ok(Some(Self(fd))),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn for_each_entry(
+        &self,
+        mut visit: impl FnMut(&OsStr) -> io::Result<std::ops::ControlFlow<()>>,
+    ) -> io::Result<()> {
+        let listing = openat(
+            &self.0,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut dir = Dir::new(listing)?;
+        while let Some(entry) = dir.read() {
+            let entry = entry?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            if visit(OsStr::from_bytes(bytes))?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

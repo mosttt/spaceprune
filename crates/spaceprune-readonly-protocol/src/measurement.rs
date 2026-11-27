@@ -8,13 +8,14 @@ pub(super) fn measure_roots(
     control_directory: Option<&Path>,
     expires_at: Option<u64>,
     context: Option<&OperationContext>,
+    expected_identities: &[Option<spaceprune_access::filesystem::FileIdentity>],
 ) -> Result<AggregateMetadata, HelperError> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, openat, statat};
     use std::os::unix::ffi::OsStrExt as _;
 
     let mut aggregate = AggregateMetadata::default();
     let mut queue = VecDeque::new();
-    for root in roots {
+    for (index, root) in roots.iter().enumerate() {
         if context.is_some_and(OperationContext::is_stopped)
             || helper_should_stop(control_directory, expires_at)
         {
@@ -38,6 +39,14 @@ pub(super) fn measure_roots(
                 continue;
             }
         };
+        #[allow(clippy::unnecessary_cast)]
+        if let Some(Some(expected)) = expected_identities.get(index)
+            && (metadata.st_dev as u64 != expected.device
+                || metadata.st_ino as u64 != expected.inode)
+        {
+            aggregate.skipped_entries = aggregate.skipped_entries.saturating_add(1);
+            continue;
+        }
         match FileType::from_raw_mode(metadata.st_mode) {
             FileType::RegularFile => {
                 aggregate.accessible_roots = aggregate.accessible_roots.saturating_add(1);
@@ -149,9 +158,25 @@ pub(super) fn measure_roots(
     control_directory: Option<&Path>,
     expires_at: Option<u64>,
     context: Option<&OperationContext>,
+    expected_identities: &[Option<spaceprune_access::filesystem::FileIdentity>],
 ) -> Result<AggregateMetadata, HelperError> {
-    let aggregate = spaceprune_windows_elevation::measure_readonly_metadata(
+    let expected: Vec<Option<spaceprune_windows_elevation::PinnedRootIdentity>> =
+        expected_identities
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_ref()
+                    .map(|id| spaceprune_windows_elevation::PinnedRootIdentity {
+                        device: id.device,
+                        inode: id.inode,
+                        high: id.high,
+                        birth: id.birth,
+                    })
+            })
+            .collect();
+    let aggregate = spaceprune_windows_elevation::measure_readonly_metadata_verified(
         roots,
+        &expected,
         MAX_METADATA_ENTRIES as u64,
         MAX_METADATA_DEPTH,
         || {
@@ -173,6 +198,7 @@ pub(super) fn measure_roots(
     _control_directory: Option<&Path>,
     _expires_at: Option<u64>,
     _context: Option<&OperationContext>,
+    _expected_identities: &[Option<spaceprune_access::filesystem::FileIdentity>],
 ) -> Result<AggregateMetadata, HelperError> {
     Err(HelperError)
 }

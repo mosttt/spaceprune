@@ -1,7 +1,9 @@
 //! Preserve ordinary discovery across a native read-only cache inspection.
 
 use super::*;
-use spaceprune_access::{IoFailure, IoFailureKind, NativePath, filesystem::inspect_directory};
+use spaceprune_access::{
+    IoFailure, IoFailureKind, NativePath, filesystem::inspect_directory_with_identity,
+};
 use spaceprune_plugin_api::{SystemCacheScanRequest, SystemCacheSource};
 
 const SOURCE_KEY: &str = "system-cache-source";
@@ -133,8 +135,32 @@ pub fn inspect(
     progress: &dyn ProgressSink,
     context: &OperationContext,
 ) -> PluginResult<HandlerScanResult> {
+    inspect_with_pinned(request, None, progress, context)
+}
+
+/// Inspect the frozen source while enforcing pre-validated pinned root existence and identity.
+pub fn inspect_pinned(
+    request: &SystemCacheScanRequest,
+    pinned_state: &[(bool, Option<spaceprune_access::filesystem::FileIdentity>)],
+    progress: &dyn ProgressSink,
+    context: &OperationContext,
+) -> PluginResult<HandlerScanResult> {
+    inspect_with_pinned(request, Some(pinned_state), progress, context)
+}
+
+fn inspect_with_pinned(
+    request: &SystemCacheScanRequest,
+    pinned_state: Option<&[(bool, Option<spaceprune_access::filesystem::FileIdentity>)]>,
+    progress: &dyn ProgressSink,
+    context: &OperationContext,
+) -> PluginResult<HandlerScanResult> {
     if spaceprune_plugin_developer_tools::is_cache_handler(&request.task.handler_id) {
-        return spaceprune_plugin_developer_tools::inspect(request, progress, context);
+        return match pinned_state {
+            Some(states) => {
+                spaceprune_plugin_developer_tools::inspect_pinned(request, states, progress, context)
+            }
+            None => spaceprune_plugin_developer_tools::inspect(request, progress, context),
+        };
     }
     validate(request)?;
     measure(
@@ -142,6 +168,7 @@ pub fn inspect(
         &request.task,
         request.source.clone(),
         None,
+        pinned_state,
         progress,
         context,
     )
@@ -171,6 +198,7 @@ pub(super) fn ordinary(
         task,
         source,
         action.unavailable_reason,
+        None,
         progress,
         context,
     )
@@ -181,6 +209,7 @@ fn measure(
     task: &TaskRequest,
     source: SystemCacheSource,
     unavailable_reason: Option<String>,
+    pinned_state: Option<&[(bool, Option<spaceprune_access::filesystem::FileIdentity>)]>,
     progress: &dyn ProgressSink,
     context: &OperationContext,
 ) -> PluginResult<HandlerScanResult> {
@@ -195,12 +224,27 @@ fn measure(
         .iter()
         .map(|path| path.to_path_buf().ok_or_else(invalid_source))
         .collect::<PluginResult<_>>()?;
+    if let Some(states) = pinned_state
+        && states.len() != roots.len()
+    {
+        return Err(invalid_source());
+    }
     if available && matches!(kind, Kind::PackageCache | Kind::Journal | Kind::Coredumps) {
-        for path in &roots {
+        for (index, path) in roots.iter().enumerate() {
             if let Err(error) = context.check() {
                 issues.push(issue(path, spaceprune_access::error::classify(&error)));
                 break;
             }
+            let expected_identity = if let Some(states) = pinned_state {
+                let (exists, expected_id) = &states[index];
+                if !*exists {
+                    measured = true;
+                    continue;
+                }
+                expected_id.as_ref()
+            } else {
+                None
+            };
             progress.emit(ProgressEvent {
                 phase: ProgressPhase::Measure,
                 module_id: Some(task.module_id.clone()),
@@ -213,7 +257,12 @@ fn measure(
                     &[("path", path.display().to_string())],
                 ),
             });
-            let failure = match inspect_directory(path, source.binding.as_ref(), context) {
+            let failure = match inspect_directory_with_identity(
+                path,
+                source.binding.as_ref(),
+                expected_identity,
+                context,
+            ) {
                 Ok(value) => {
                     bytes = bytes.saturating_add(value.observed_bytes);
                     measured = true;
@@ -362,6 +411,7 @@ mod tests {
             &task,
             source.clone(),
             None,
+            None,
             &NullProgress,
             &OperationContext::default(),
         )
@@ -379,6 +429,7 @@ mod tests {
             Kind::Journal,
             &task,
             source,
+            None,
             None,
             &NullProgress,
             &cancelled,

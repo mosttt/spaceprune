@@ -56,6 +56,11 @@ pub fn executable_signer_cert_der(path: &Path) -> Option<Vec<u8>> {
     signature::verified_leaf_der(&pin.path, pin.file())
 }
 
+/// Return whether `path` is a local, non-reparse executable under native Program Files owned by administrators.
+pub fn is_admin_protected_executable(path: &Path) -> bool {
+    PinnedFile::open_native_installed(path).is_some()
+}
+
 /// Authenticate a kernel-reported pipe peer against its primary token and executable image.
 pub fn verify_process_peer(
     pid: u32,
@@ -100,7 +105,14 @@ pub fn verify_process_peer(
     let Some(path) = query_image_path(&process) else {
         return false;
     };
-    let Some(pin) = PinnedFile::open(&path, false) else {
+    // Signature or pinned-image authentication requires an administrator-owned native Program Files
+    // executable so an unprivileged caller cannot replace the file at `path` after process creation.
+    let pin = if expected_signer_der.is_some() || expected_image_path.is_some() {
+        PinnedFile::open_native_installed(&path)
+    } else {
+        PinnedFile::open(&path, false)
+    };
+    let Some(pin) = pin else {
         return false;
     };
     let Some(path) = query_image_path(&process) else {

@@ -100,12 +100,19 @@ pub(super) fn task(root: &Path, method: &str) -> TaskRequest {
 
 pub(super) fn item(path: &Path) -> CleanupItem {
     let mut result = HandlerScanResult::default();
+    let root = path.parent().unwrap();
+    let opened = spaceprune_access::filesystem::NoFollowDirectory::open(root).unwrap();
+    let candidate = SelectedCandidate {
+        path: path.to_path_buf(),
+        identity: spaceprune_access::filesystem::read_identity(path).unwrap(),
+    };
     append_item(
         &mut result,
-        path,
+        &candidate,
         ScanRoot {
-            path: path.parent().unwrap(),
+            path: root,
             index: 0,
+            opened: &opened,
         },
         &Recommend::default(),
         0,

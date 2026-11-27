@@ -54,7 +54,7 @@ impl Snapshot {
                 HKEY_LOCAL_MACHINE,
                 wide(KEY).as_ptr(),
                 0,
-                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
                 &mut raw,
             )
         } {
@@ -137,7 +137,7 @@ fn value(key: &Key, name: &str) -> Option<OsString> {
         )
     } != ERROR_SUCCESS
         || bytes < 2
-        || bytes % 2 != 0
+        || !bytes.is_multiple_of(2)
     {
         return None;
     }
@@ -154,7 +154,7 @@ pub fn read_readonly_service_config() -> Option<(String, PathBuf)> {
             HKEY_LOCAL_MACHINE,
             wide(KEY).as_ptr(),
             0,
-            KEY_READ,
+            KEY_READ | KEY_WOW64_64KEY,
             &mut key,
         )
     } != ERROR_SUCCESS
@@ -177,7 +177,7 @@ pub(super) fn save(sid: &str, path: &Path) -> Result<(), ElevationError> {
             0,
             ptr::null(),
             0,
-            KEY_SET_VALUE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
             ptr::null(),
             &mut key,
             ptr::null_mut(),
@@ -220,8 +220,8 @@ pub(super) fn save(sid: &str, path: &Path) -> Result<(), ElevationError> {
 }
 
 pub(super) fn remove() -> Result<(), ElevationError> {
-    // SAFETY: Only the fixed service subkey is targeted.
-    match unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, wide(KEY).as_ptr()) } {
+    // SAFETY: Only the fixed service subkey in the native 64-bit registry view is targeted.
+    match unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, wide(KEY).as_ptr(), KEY_WOW64_64KEY, 0) } {
         ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
         _ => Err(ElevationError::Unavailable),
     }

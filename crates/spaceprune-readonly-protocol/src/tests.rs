@@ -402,7 +402,7 @@ fn metadata_measurement_never_follows_symlinks_or_reads_contents() {
         fs::write(&outside, [0_u8; 99]).expect("外部文件");
         symlink(outside, root.join("outside-link")).expect("符号链接");
     }
-    let aggregate = measure_roots(&[root], None, None, None).unwrap();
+    let aggregate = measure_roots(&[root], None, None, None, &[]).unwrap();
     assert_eq!(aggregate.logical_bytes, 17);
     #[cfg(unix)]
     assert_eq!(aggregate.inspected_entries, 1);
@@ -436,12 +436,12 @@ fn metadata_measurement_excludes_interrupted_execution_artifacts() {
         let excluded = root.join(name);
         fs::create_dir(&excluded).unwrap();
         fs::write(excluded.join("retained.bin"), [0_u8; 99]).unwrap();
-        let direct = measure_roots(&[excluded], None, None, None).unwrap();
+        let direct = measure_roots(&[excluded], None, None, None, &[]).unwrap();
         assert_eq!(direct.logical_bytes, 0);
         assert_eq!(direct.accessible_roots, 0);
         assert_eq!(direct.skipped_entries, 1);
     }
-    let aggregate = measure_roots(&[root], None, None, None).unwrap();
+    let aggregate = measure_roots(&[root], None, None, None, &[]).unwrap();
     assert_eq!(aggregate.logical_bytes, 17);
     assert_eq!(aggregate.inspected_entries, 1);
     assert_eq!(aggregate.skipped_entries, 2);
@@ -496,4 +496,19 @@ fn filesystem_scan_rejects_non_local_prefixes_before_probing_ancestors() {
             |_| { panic!("Non-local paths must be rejected before the first metadata probe") }
         ));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn filesystem_scan_validates_missing_leaf_root_to_leaf_without_reparse_traversal() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("optional-missing-dir").join("nested");
+    assert!(helper_root_is_valid(
+        &missing,
+        HelperOperation::ScanFilesystemTask
+    ));
+    assert!(!helper_root_is_valid(
+        &missing,
+        HelperOperation::MeasureNavigationBoundary
+    ));
 }

@@ -5,8 +5,8 @@ pub use system_cache::measurement::{inspect_tmpfiles_task, validate_tmpfiles_tas
 pub use system_cache::register as register_system_handlers;
 #[cfg(target_os = "linux")]
 pub use system_cache::scan::{
-    inspect as inspect_system_cache, prepare as prepare_system_cache_scan,
-    validate as validate_system_cache_scan,
+    inspect as inspect_system_cache, inspect_pinned as inspect_system_cache_pinned,
+    prepare as prepare_system_cache_scan, validate as validate_system_cache_scan,
 };
 
 /// Preserve the former platform-level inventory, including its original Go handler identity.

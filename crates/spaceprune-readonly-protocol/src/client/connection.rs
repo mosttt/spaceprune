@@ -39,11 +39,15 @@ impl From<PermissionOutcome> for StartupFailure {
 impl Connection {
     pub(super) fn start(
         operation: &OperationContext,
+        request_context: &OperationContext,
         progress: &dyn spaceprune_plugin_api::ProgressSink,
         requires_developer_handlers: bool,
+        prefer_service: bool,
     ) -> Result<Self, StartupFailure> {
         #[cfg(not(target_os = "linux"))]
         let _ = requires_developer_handlers;
+        #[cfg(not(target_os = "windows"))]
+        let _ = (request_context, prefer_service);
         #[cfg(not(target_os = "linux"))]
         let _input = spaceprune_plugin_api::ProgressInputGuard::new(progress);
         #[cfg(target_os = "macos")]
@@ -52,7 +56,7 @@ impl Connection {
             shutdown_unconfirmed: failure.shutdown_unconfirmed,
         })?;
         #[cfg(target_os = "windows")]
-        let inner = platform::Connection::start(operation)?;
+        let inner = platform::Connection::start(operation, request_context, prefer_service)?;
         #[cfg(target_os = "linux")]
         let inner = platform::Connection::start(
             operation,
@@ -91,6 +95,20 @@ impl Connection {
 
     pub(super) fn is_alive(&mut self) -> bool {
         self.inner.is_alive()
+    }
+    #[cfg(target_os = "windows")]
+    pub(super) fn is_service(&self) -> bool {
+        self.inner.is_service()
+    }
+    pub(super) fn service_connect_lost(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.service_connect_lost()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
     pub(super) fn measure(
         &mut self,

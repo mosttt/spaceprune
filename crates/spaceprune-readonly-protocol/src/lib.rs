@@ -490,47 +490,65 @@ fn request_root_shape_is_valid(operation: HelperOperation, roots: &[PathBuf]) ->
     }
 }
 
-fn helper_root_is_valid(path: &Path, operation: HelperOperation) -> bool {
-    helper_root_is_valid_with(path, operation, |ancestor| {
-        !fs::symlink_metadata(ancestor)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    })
+#[cfg(target_os = "windows")]
+struct PinnedRoot(spaceprune_windows_elevation::PinnedMetadataRoot);
+#[cfg(unix)]
+struct PinnedRoot {
+    _root: Option<spaceprune_access::filesystem::PinnedUnixRoot>,
+    identity: Option<spaceprune_access::filesystem::FileIdentity>,
+    exists: bool,
+}
+#[cfg(not(any(unix, target_os = "windows")))]
+struct PinnedRoot {
+    exists: bool,
 }
 
-fn helper_root_is_valid_with(
-    path: &Path,
-    operation: HelperOperation,
-    exists: impl Fn(&Path) -> bool,
-) -> bool {
+impl PinnedRoot {
+    fn exists(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.0.exists()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.exists
+        }
+    }
+
+    fn expected_identity(&self) -> Option<spaceprune_access::filesystem::FileIdentity> {
+        #[cfg(unix)]
+        {
+            self.identity.clone()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.0
+                .identity()
+                .map(|id| spaceprune_access::filesystem::FileIdentity {
+                    device: id.device,
+                    inode: id.inode,
+                    high: id.high,
+                    birth: id.birth,
+                })
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            None
+        }
+    }
+}
+
+fn pin_helper_root(path: &Path, operation: HelperOperation) -> Option<PinnedRoot> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
-        return false;
+        return None;
     }
     #[cfg(target_os = "windows")]
     if !matches!(path.components().next(), Some(Component::Prefix(prefix))
         if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
     {
-        return false;
+        return None;
     }
-    // An absent optional recipe root must not block inspection of other registered roots.
-    let existing = if matches!(
-        operation,
-        HelperOperation::ScanFilesystemTask | HelperOperation::ScanSystemCacheTask
-    ) {
-        path.ancestors().find(|ancestor| exists(ancestor))
-    } else {
-        Some(path)
-    };
-    existing.is_some_and(|existing| {
-        #[cfg(target_os = "windows")]
-        {
-            spaceprune_windows_elevation::valid_metadata_root(existing)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            fs::symlink_metadata(existing).is_ok_and(|metadata| !metadata.file_type().is_symlink())
-                && fs::canonicalize(existing).is_ok_and(|canonical| canonical == existing)
-        }
-    }) && match operation {
+    let scope_ok = match operation {
         HelperOperation::MeasureRegisteredSource => {
             !root_is_too_broad(path) && privileged_root_is_allowlisted(path)
         }
@@ -541,7 +559,94 @@ fn helper_root_is_valid_with(
         HelperOperation::ScanSnapperTask
         | HelperOperation::InspectSnapperTask
         | HelperOperation::ScanTmpfilesPolicy => false,
+    };
+    if !scope_ok {
+        return None;
     }
+    let allow_missing = matches!(
+        operation,
+        HelperOperation::ScanFilesystemTask | HelperOperation::ScanSystemCacheTask
+    );
+    #[cfg(target_os = "windows")]
+    {
+        spaceprune_windows_elevation::pin_metadata_root(path, allow_missing).map(PinnedRoot)
+    }
+    #[cfg(unix)]
+    {
+        match spaceprune_access::filesystem::NoFollowDirectory::pin_strict_unix(path, allow_missing)
+        {
+            Ok(Some((root, identity))) => Some(PinnedRoot {
+                _root: Some(root),
+                identity: Some(identity),
+                exists: true,
+            }),
+            Ok(None) if allow_missing => Some(PinnedRoot {
+                _root: None,
+                identity: None,
+                exists: false,
+            }),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let mut prefix = PathBuf::new();
+        let mut last_existing: Option<PathBuf> = None;
+        let mut exists = true;
+        for component in path.components() {
+            prefix.push(component);
+            match fs::symlink_metadata(&prefix) {
+                Ok(metadata) if !metadata.file_type().is_symlink() => {
+                    last_existing = Some(prefix.clone());
+                }
+                Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                    exists = false;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        last_existing
+            .is_some_and(|existing| {
+                fs::canonicalize(&existing).is_ok_and(|canonical| canonical == existing)
+            })
+            .then_some(PinnedRoot { exists })
+    }
+}
+
+#[cfg(all(test, windows))]
+fn helper_root_is_valid(path: &Path, operation: HelperOperation) -> bool {
+    pin_helper_root(path, operation).is_some()
+}
+
+#[cfg(all(test, windows))]
+fn helper_root_is_valid_with(
+    path: &Path,
+    operation: HelperOperation,
+    validate_local_root: impl Fn(&Path) -> bool,
+) -> bool {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return false;
+    }
+    validate_local_root(path)
+        && match operation {
+            HelperOperation::MeasureRegisteredSource => {
+                !root_is_too_broad(path) && privileged_root_is_allowlisted(path)
+            }
+            HelperOperation::MeasureNavigationBoundary => !root_is_filesystem_root(path),
+            HelperOperation::ScanFilesystemTask | HelperOperation::ScanSystemCacheTask => {
+                !root_is_too_broad(path)
+            }
+            HelperOperation::ScanSnapperTask
+            | HelperOperation::InspectSnapperTask
+            | HelperOperation::ScanTmpfilesPolicy => false,
+        }
 }
 
 fn privileged_root_is_allowlisted(path: &Path) -> bool {

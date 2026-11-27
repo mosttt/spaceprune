@@ -2,20 +2,38 @@
 
 use super::*;
 
+fn preserve_directory_suffix(raw: &str, resolved: PathBuf) -> PathBuf {
+    let requires_dir = raw.ends_with('/')
+        || raw.ends_with("/.")
+        || (cfg!(windows) && (raw.ends_with('\\') || raw.ends_with(r"\.")));
+    if !requires_dir {
+        return resolved;
+    }
+    let mut os = resolved.into_os_string();
+    let encoded = os.as_encoded_bytes();
+    let already = encoded.ends_with(b"/") || (cfg!(windows) && encoded.ends_with(b"\\"));
+    if !already {
+        os.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    PathBuf::from(os)
+}
+
 pub(super) fn resolve_root(value: &str) -> PluginResult<PathBuf> {
     let path = PathBuf::from(value);
-    std::path::absolute(path).map_err(|error| {
-        PluginError::new(
-            "current-directory-unavailable",
-            spaceprune_plugin_api::messages::message(
-                "filesystem.resolve_root",
-                &[
-                    ("value", (value).to_string()),
-                    ("error", (error).to_string()),
-                ],
-            ),
-        )
-    })
+    std::path::absolute(path)
+        .map(|resolved| preserve_directory_suffix(value, resolved))
+        .map_err(|error| {
+            PluginError::new(
+                "current-directory-unavailable",
+                spaceprune_plugin_api::messages::message(
+                    "filesystem.resolve_root",
+                    &[
+                        ("value", (value).to_string()),
+                        ("error", (error).to_string()),
+                    ],
+                ),
+            )
+        })
 }
 
 pub(super) fn parse_options(task: &TaskRequest) -> PluginResult<Options> {
@@ -96,8 +114,16 @@ pub(super) fn validate_root(root: &RootOptions) -> PluginResult<()> {
     Ok(())
 }
 
-pub(super) fn validate_persistent_bindings(root: &RootOptions, path: &Path) -> std::io::Result<()> {
-    use spaceprune_access::{IoFailureKind, error::failure, filesystem::read_identity};
+pub(super) fn validate_persistent_bindings_anchored(
+    root: &RootOptions,
+    opened: &spaceprune_access::filesystem::NoFollowRoot,
+    context: &OperationContext,
+) -> std::io::Result<()> {
+    use spaceprune_access::{
+        IoFailureKind,
+        error::failure,
+        filesystem::{NoFollowDirectory, NoFollowRoot},
+    };
     use spaceprune_contracts::rule::RuleScope;
     if root.scope == RuleScope::ExactFile && root.bindings.is_empty() {
         return Err(failure(
@@ -106,13 +132,13 @@ pub(super) fn validate_persistent_bindings(root: &RootOptions, path: &Path) -> s
         ));
     }
     for binding in &root.bindings {
+        context.check()?;
         if binding.host_id != spaceprune_access::host::identity()? {
             return Err(failure(
                 IoFailureKind::TargetChanged,
                 spaceprune_plugin_api::messages::text("filesystem.rebind_host"),
             ));
         }
-        let mut target = path.to_path_buf();
         for part in &binding.relative {
             if part.is_empty()
                 || part.contains(['/', '\\'])
@@ -126,14 +152,6 @@ pub(super) fn validate_persistent_bindings(root: &RootOptions, path: &Path) -> s
                     spaceprune_plugin_api::messages::text("filesystem.invalid_component"),
                 ));
             }
-            target.push(part);
-        }
-        let metadata = std::fs::symlink_metadata(&target)?;
-        if (root.scope == RuleScope::ExactFile) == metadata.is_dir() {
-            return Err(failure(
-                IoFailureKind::BoundaryViolation,
-                spaceprune_plugin_api::messages::text("filesystem.scope_type"),
-            ));
         }
         if root.scope == RuleScope::DirectoryChildren && binding.relative.len() > 1 {
             return Err(failure(
@@ -141,7 +159,44 @@ pub(super) fn validate_persistent_bindings(root: &RootOptions, path: &Path) -> s
                 spaceprune_plugin_api::messages::text("filesystem.children_binding"),
             ));
         }
-        if read_identity(&target)? != binding.identity {
+        let (is_dir, observed_identity) = if let Some((last, parents)) =
+            binding.relative.split_last()
+        {
+            let NoFollowRoot::Directory(root_dir, _) = opened else {
+                return Err(failure(
+                    IoFailureKind::BoundaryViolation,
+                    spaceprune_plugin_api::messages::text("filesystem.scope_type"),
+                ));
+            };
+            let mut owned: Option<NoFollowDirectory> = None;
+            for part in parents {
+                context.check()?;
+                let current = owned.as_ref().unwrap_or(root_dir);
+                let Some(next) = current.open_child_traverse(std::ffi::OsStr::new(part))? else {
+                    return Err(failure(
+                        IoFailureKind::BoundaryViolation,
+                        spaceprune_plugin_api::messages::text("filesystem.scope_type"),
+                    ));
+                };
+                owned = Some(next);
+            }
+            context.check()?;
+            let parent = owned.as_ref().unwrap_or(root_dir);
+            let stat = parent.stat_child(std::ffi::OsStr::new(last))?;
+            (stat.is_dir, stat.identity)
+        } else {
+            match opened {
+                NoFollowRoot::Directory(_, id) => (true, id.clone()),
+                NoFollowRoot::NonDirectory { stat, .. } => (stat.is_dir, stat.identity.clone()),
+            }
+        };
+        if (root.scope == RuleScope::ExactFile) == is_dir {
+            return Err(failure(
+                IoFailureKind::BoundaryViolation,
+                spaceprune_plugin_api::messages::text("filesystem.scope_type"),
+            ));
+        }
+        if observed_identity != binding.identity {
             return Err(failure(
                 IoFailureKind::TargetChanged,
                 spaceprune_plugin_api::messages::text("filesystem.rebind_replaced"),

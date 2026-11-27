@@ -60,18 +60,130 @@ const CANCELLED_EXIT_CODE: u32 = 1_223;
 const TIMED_OUT_EXIT_CODE: u32 = 1_460;
 
 pub(super) fn program_files_roots() -> Vec<PathBuf> {
-    [
+    let mut roots: Vec<PathBuf> = [
         FOLDERID_ProgramFiles,
         FOLDERID_ProgramFilesX64,
         FOLDERID_ProgramFilesX86,
     ]
     .iter()
     .filter_map(known_folder_path)
-    .collect()
+    .collect();
+    if let Some(native) = native_program_files_directory()
+        && !roots.iter().any(|existing| {
+            existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&native.to_string_lossy())
+        })
+    {
+        roots.insert(0, native);
+    }
+    roots
 }
 
 pub(super) fn native_program_files_directory() -> Option<PathBuf> {
-    known_folder_path(&FOLDERID_ProgramFiles)
+    match is_wow64_process() {
+        Some(true) => registry_native_program_files_directory(),
+        Some(false) => known_folder_path(&FOLDERID_ProgramFiles),
+        None => None,
+    }
+}
+
+fn is_wow64_process() -> Option<bool> {
+    use windows_sys::Win32::System::{
+        SystemInformation::IMAGE_FILE_MACHINE_UNKNOWN,
+        Threading::{GetCurrentProcess, IsWow64Process2},
+    };
+    let mut process_machine = 0_u16;
+    let mut native_machine = 0_u16;
+    // SAFETY: Current process pseudo-handle and writable machine outputs are valid;
+    // IsWow64Process2 accurately reports WOW64 on both x64 and ARM64 Windows.
+    if unsafe {
+        IsWow64Process2(
+            GetCurrentProcess(),
+            &raw mut process_machine,
+            &raw mut native_machine,
+        )
+    } == 0
+    {
+        return None;
+    }
+    Some(process_machine != IMAGE_FILE_MACHINE_UNKNOWN)
+}
+
+pub(super) fn registry_native_program_files_directory() -> Option<PathBuf> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_SZ, RegCloseKey,
+            RegOpenKeyExW, RegQueryValueExW,
+        },
+    };
+    let subkey = wide_null(OsStr::new(r"SOFTWARE\Microsoft\Windows\CurrentVersion"));
+    let value_name = wide_null(OsStr::new("ProgramFilesDir"));
+    let mut key: HKEY = ptr::null_mut();
+    // SAFETY: NUL-terminated subkey name and writable HKEY output; KEY_WOW64_64KEY reads the native
+    // 64-bit registry view even from a 32-bit WOW64 process.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &raw mut key,
+        )
+    } != ERROR_SUCCESS
+    {
+        return None;
+    }
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            // SAFETY: KeyGuard owns one opened HKEY and closes it once.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let key = KeyGuard(key);
+    let mut value_type = 0_u32;
+    let mut byte_len = 0_u32;
+    // SAFETY: Queries required buffer size for a static value name on a live registry handle.
+    if unsafe {
+        RegQueryValueExW(
+            key.0,
+            value_name.as_ptr(),
+            ptr::null(),
+            &raw mut value_type,
+            ptr::null_mut(),
+            &raw mut byte_len,
+        )
+    } != ERROR_SUCCESS
+        || value_type != REG_SZ
+        || !(2..=32 * 1024).contains(&byte_len)
+        || !byte_len.is_multiple_of(2)
+    {
+        return None;
+    }
+    let mut units = vec![0_u16; (byte_len as usize) / 2];
+    // SAFETY: Buffer is aligned and sized to `byte_len` bytes for the UTF-16 registry string.
+    if unsafe {
+        RegQueryValueExW(
+            key.0,
+            value_name.as_ptr(),
+            ptr::null(),
+            &raw mut value_type,
+            units.as_mut_ptr().cast(),
+            &raw mut byte_len,
+        )
+    } != ERROR_SUCCESS
+        || value_type != REG_SZ
+    {
+        return None;
+    }
+    let count = ((byte_len as usize) / 2).min(units.len());
+    let text = &units[..count];
+    let trimmed = text.split(|&unit| unit == 0).next().unwrap_or(&[]);
+    (!trimmed.is_empty()).then(|| PathBuf::from(OsString::from_wide(trimmed)))
 }
 
 fn known_folder_path(folder_id: &windows_sys::core::GUID) -> Option<PathBuf> {

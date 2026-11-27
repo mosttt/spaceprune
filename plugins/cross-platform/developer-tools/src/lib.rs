@@ -14,7 +14,7 @@ mod scan;
 pub use discovery::discover_legacy_go_task;
 pub use discovery::{discover_tasks, probe_tasks};
 #[cfg(target_os = "linux")]
-pub use scan::{inspect, prepare, validate};
+pub use scan::{inspect, inspect_pinned, prepare, validate};
 
 #[cfg(target_os = "linux")]
 use serde::Deserialize;

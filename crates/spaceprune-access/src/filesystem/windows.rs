@@ -310,5 +310,120 @@ fn remove_entry(
     }
 }
 
+fn filetime_to_unix_secs(ticks: i64) -> Option<u64> {
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    u64::try_from(ticks.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)? / 10_000_000).ok()
+}
+
+fn modified_unix(file: &File) -> io::Result<Option<u64>> {
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: The buffer matches FileBasicInfo and remains valid for this synchronous query.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(filetime_to_unix_secs(basic.LastWriteTime))
+}
+
+fn stat_handle(file: &File) -> io::Result<super::NoFollowEntryStat> {
+    let id = identity(file)?;
+    let flags = attributes(file)?;
+    let reparse = flags & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let is_dir = !reparse && (flags & FILE_ATTRIBUTE_DIRECTORY != 0);
+    let is_file = !reparse && (flags & FILE_ATTRIBUTE_DIRECTORY == 0);
+    let logical_bytes = if is_dir { 0 } else { byte_size(file)? };
+    let modified = modified_unix(file)?;
+    Ok(super::NoFollowEntryStat {
+        identity: id,
+        is_dir,
+        is_file,
+        logical_bytes,
+        modified_unix: modified,
+    })
+}
+
+pub(super) struct NoFollowDir(File);
+
+impl NoFollowDir {
+    fn from_opened(opened: handles::OpenedRoot) -> io::Result<super::NoFollowRoot> {
+        Ok(match opened {
+            handles::OpenedRoot::Directory(file) => {
+                let id = identity(&file)?;
+                super::NoFollowRoot::Directory(super::NoFollowDirectory { inner: Self(file) }, id)
+            }
+            handles::OpenedRoot::NonDirectory {
+                parent,
+                name,
+                handle,
+            } => {
+                let stat = stat_handle(&handle)?;
+                super::NoFollowRoot::NonDirectory {
+                    parent: super::NoFollowDirectory {
+                        inner: Self(parent),
+                    },
+                    name,
+                    stat,
+                }
+            }
+        })
+    }
+
+    pub(super) fn open(path: &Path, list_root: bool) -> io::Result<super::NoFollowRoot> {
+        Self::from_opened(handles::open_path_directory_no_follow(path, list_root)?)
+    }
+
+    pub(super) fn open_strict(path: &Path, list_root: bool) -> io::Result<super::NoFollowRoot> {
+        Self::from_opened(handles::open_path_strict_no_follow(path, list_root)?)
+    }
+
+    pub(super) fn identity(&self) -> io::Result<FileIdentity> {
+        identity(&self.0)
+    }
+
+    pub(super) fn modified_unix(&self) -> io::Result<Option<u64>> {
+        modified_unix(&self.0)
+    }
+
+    pub(super) fn stat_child(
+        &self,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<super::NoFollowEntryStat> {
+        let child = handles::open_child_stat(&self.0, name)?;
+        stat_handle(&child)
+    }
+
+    pub(super) fn open_child(&self, name: &std::ffi::OsStr) -> io::Result<Option<Self>> {
+        handles::open_child_directory_no_follow(&self.0, name).map(|dir| dir.map(Self))
+    }
+
+    pub(super) fn open_child_traverse(&self, name: &std::ffi::OsStr) -> io::Result<Option<Self>> {
+        handles::open_child_directory_search_only(&self.0, name).map(|dir| dir.map(Self))
+    }
+
+    pub(super) fn for_each_entry(
+        &self,
+        mut visit: impl FnMut(&std::ffi::OsStr) -> io::Result<std::ops::ControlFlow<()>>,
+    ) -> io::Result<()> {
+        let listing = handles::open_listing(&self.0)?;
+        let mut restart = true;
+        while let Some(batch) = handles::read_directory(&listing, restart)? {
+            restart = false;
+            for name in batch {
+                if visit(&name)?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;

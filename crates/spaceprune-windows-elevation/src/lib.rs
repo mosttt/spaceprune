@@ -53,7 +53,8 @@ mod installer;
 pub use host_process::{HostProcess, current_process_creation_time};
 #[cfg(target_os = "windows")]
 pub use installation::{
-    SignedFile, TrustedExecutable, executable_signer_cert_der, verify_process_peer,
+    SignedFile, TrustedExecutable, executable_signer_cert_der, is_admin_protected_executable,
+    verify_process_peer,
 };
 #[cfg(windows)]
 mod readonly_service;
@@ -260,10 +261,46 @@ pub fn measure_readonly_metadata(
     readonly::measure(roots, max_entries, max_depth, should_stop)
 }
 
+/// Same as [`measure_readonly_metadata`], additionally verifying each reopened root against its
+/// expected [`PinnedRootIdentity`] when supplied so concurrently replaced roots are never measured.
+#[cfg(target_os = "windows")]
+pub fn measure_readonly_metadata_verified(
+    roots: &[std::path::PathBuf],
+    expected_identities: &[Option<PinnedRootIdentity>],
+    max_entries: u64,
+    max_depth: usize,
+    should_stop: impl FnMut() -> bool,
+) -> ReadonlyMetadata {
+    readonly::measure_verified(
+        roots,
+        expected_identities,
+        max_entries,
+        max_depth,
+        should_stop,
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub use readonly::{PinnedMetadataRoot, PinnedRootIdentity};
+
 /// Open a local metadata root component by component, rejecting reparse points and UNC paths.
 #[cfg(target_os = "windows")]
 pub fn valid_metadata_root(path: &Path) -> bool {
     readonly::valid_metadata_root(path)
+}
+
+/// Validate a local metadata root strictly from drive root downward, stopping cleanly on a missing
+/// optional suffix without traversing any reparse point or issuing redirected I/O.
+#[cfg(target_os = "windows")]
+pub fn valid_metadata_root_allow_missing(path: &Path) -> bool {
+    readonly::valid_metadata_root_allow_missing(path)
+}
+
+/// Validate and pin every existing ancestor handle from drive root to `path` (stopping on a missing
+/// optional suffix when `allow_missing` is true) so ancestors cannot be swapped into reparse points.
+#[cfg(target_os = "windows")]
+pub fn pin_metadata_root(path: &Path, allow_missing: bool) -> Option<PinnedMetadataRoot> {
+    readonly::pin_metadata_root(path, allow_missing)
 }
 
 /// 从授权根句柄逐组件打开普通文件并返回稳定身份，不跟随任何 reparse point。
@@ -464,5 +501,12 @@ mod tests {
         assert!(!super::is_under_program_files(
             &std::env::current_exe().expect("当前测试程序")
         ));
+        let native = super::native_program_files_directory().expect("native Program Files");
+        let reg = super::native::registry_native_program_files_directory()
+            .expect("registry native Program Files");
+        assert_eq!(
+            std::fs::canonicalize(native).expect("canonical native"),
+            std::fs::canonicalize(reg).expect("canonical registry")
+        );
     }
 }

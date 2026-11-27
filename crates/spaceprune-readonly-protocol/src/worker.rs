@@ -2,6 +2,34 @@
 
 use super::*;
 
+type PinnedRootState = (bool, Option<spaceprune_access::filesystem::FileIdentity>);
+
+fn pin_request_roots(
+    roots: &[PathBuf],
+    operation: HelperOperation,
+    context: &OperationContext,
+) -> Result<(Vec<PinnedRoot>, Vec<PinnedRootState>), HelperError> {
+    // On Unix, holding one descriptor per root for up to 64 roots can exhaust a tight soft limit
+    // (e.g. RLIMIT_NOFILE=64) before traversal begins; retain pin descriptors up to 8 roots, and
+    // for larger multi-root requests validate every root strictly from `/` and capture its
+    // `(exists, FileIdentity)` while releasing each pin descriptor before the next root.
+    #[cfg(unix)]
+    let retain_pins = roots.len() <= 8;
+    #[cfg(not(unix))]
+    let retain_pins = true;
+    let mut pinned_roots = Vec::with_capacity(if retain_pins { roots.len() } else { 0 });
+    let mut pinned_state = Vec::with_capacity(roots.len());
+    for root in roots {
+        context.check().map_err(|_| HelperError)?;
+        let pin = pin_helper_root(root, operation).ok_or(HelperError)?;
+        pinned_state.push((pin.exists(), pin.expected_identity()));
+        if retain_pins {
+            pinned_roots.push(pin);
+        }
+    }
+    Ok((pinned_roots, pinned_state))
+}
+
 pub(super) fn run_helper(request_path: &Path, expected_nonce: &str) -> Result<(), HelperError> {
     run_helper_for_owner(request_path, expected_nonce, None, None)
 }
@@ -29,12 +57,8 @@ pub(super) fn run_helper_for_owner(
         ResourceBudget::workflow(),
     )
     .map_err(|_| HelperError)?;
-    for root in &request.roots {
-        context.check().map_err(|_| HelperError)?;
-        if !helper_root_is_valid(root, request.operation) {
-            return Err(HelperError);
-        }
-    }
+    let (_pinned_roots, pinned_state) =
+        pin_request_roots(&request.roots, request.operation, &context)?;
     context.check().map_err(|_| HelperError)?;
     fs::remove_file(&request_path).map_err(|_| HelperError)?;
     let control_directory = request_path.parent().ok_or(HelperError)?;
@@ -52,7 +76,7 @@ pub(super) fn run_helper_for_owner(
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let result = execute_request(&request, control_directory, &context);
+        let result = execute_request(&request, control_directory, &context, &pinned_state);
         done.store(true, std::sync::atomic::Ordering::Release);
         result
     })
@@ -62,8 +86,9 @@ fn execute_request(
     request: &HelperRequest,
     control_directory: &Path,
     context: &OperationContext,
+    pinned_state: &[(bool, Option<spaceprune_access::filesystem::FileIdentity>)],
 ) -> Result<(), HelperError> {
-    let response = execute_value(request, Some(control_directory), context)?;
+    let response = execute_value(request, Some(control_directory), context, pinned_state)?;
     send_response(request.response_port, &response, context)
 }
 
@@ -71,6 +96,7 @@ fn execute_value(
     request: &HelperRequest,
     control_directory: Option<&Path>,
     context: &OperationContext,
+    pinned_state: &[(bool, Option<spaceprune_access::filesystem::FileIdentity>)],
 ) -> Result<serde_json::Value, HelperError> {
     if matches!(
         request.operation,
@@ -83,7 +109,7 @@ fn execute_value(
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let task = request.scan_task.clone().ok_or(HelperError)?;
-            let result = inspect_task(request.operation, task, context);
+            let result = inspect_task(request.operation, task, context, pinned_state);
             return serde_json::to_value(TaskScanResponse {
                 schema_version: REQUEST_SCHEMA_VERSION,
                 operation: context.identity(),
@@ -97,11 +123,14 @@ fn execute_value(
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         return Err(HelperError);
     }
+    let expected_identities: Vec<Option<spaceprune_access::filesystem::FileIdentity>> =
+        pinned_state.iter().map(|(_, id)| id.clone()).collect();
     let aggregate = measure_roots(
         &request.roots,
         control_directory,
         Some(request.expires_at),
         Some(context),
+        &expected_identities,
     )?;
     let response = HelperResponse {
         schema_version: REQUEST_SCHEMA_VERSION,
@@ -152,13 +181,9 @@ pub(crate) fn execute_authenticated_payload(
     context.deadline = context.deadline.min(operation.deadline);
     context.budget = context.budget.restricted(operation.budget);
     context.cancellation = operation.cancellation.child();
-    for root in &request.roots {
-        context.check().map_err(|_| HelperError)?;
-        if !helper_root_is_valid(root, request.operation) {
-            return Err(HelperError);
-        }
-    }
-    execute_value(&request, None, &context)
+    let (_pinned_roots, pinned_state) =
+        pin_request_roots(&request.roots, request.operation, &context)?;
+    execute_value(&request, None, &context, &pinned_state)
 }
 
 #[cfg(test)]
@@ -282,20 +307,22 @@ fn inspect_task(
     operation: HelperOperation,
     task: serde_json::Value,
     context: &OperationContext,
+    pinned_state: &[(bool, Option<spaceprune_access::filesystem::FileIdentity>)],
 ) -> Result<serde_json::Value, String> {
-    use spaceprune_plugin_api::{NullProgress, TaskRequest};
+    use spaceprune_plugin_api::{HandlerScanResult, NullProgress, TaskRequest};
     #[cfg(target_os = "linux")]
     if operation == HelperOperation::ScanSystemCacheTask {
         let source = serde_json::from_value(task).map_err(|error| error.to_string())?;
-        return spaceprune_plugin_system_linux::inspect_system_cache(
+        return spaceprune_plugin_system_linux::inspect_system_cache_pinned(
             &source,
+            pinned_state,
             &NullProgress,
             context,
         )
         .map_err(|error| error.to_string())
         .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()));
     }
-    let task: TaskRequest = serde_json::from_value(task).map_err(|error| error.to_string())?;
+    let mut task: TaskRequest = serde_json::from_value(task).map_err(|error| error.to_string())?;
     match operation {
         #[cfg(target_os = "linux")]
         HelperOperation::ScanTmpfilesPolicy => {
@@ -310,9 +337,92 @@ fn inspect_task(
         HelperOperation::InspectSnapperTask => snapper::inventory(&task, context)
             .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string())),
         HelperOperation::ScanFilesystemTask => {
-            spaceprune_plugin_filesystem::scan_readonly(&task, &NullProgress, context)
-                .map_err(|error| error.to_string())
-                .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
+            // Only scan roots that existed and were pinned down to their leaf before execution;
+            // skipping absent optional roots here prevents a newly created junction at a missing
+            // suffix from being traversed after validation. Missing bound/exact-file roots emit
+            // a per-root issue just like an ordinary scan without aborting valid sibling roots.
+            let mut original_indices = Vec::new();
+            let mut expected_identities = Vec::new();
+            let mut missing_bound_issues = Vec::new();
+            let mut scan_existing = true;
+            if let Some(roots) = task
+                .options
+                .get_mut("roots")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                if roots.len() != pinned_state.len() {
+                    return Err("filesystem root count mismatch".into());
+                }
+                let mut existing = Vec::with_capacity(roots.len());
+                for (index, (root, (exists, expected_id))) in std::mem::take(roots)
+                    .into_iter()
+                    .zip(pinned_state)
+                    .enumerate()
+                {
+                    if *exists {
+                        original_indices.push(index);
+                        expected_identities.push(expected_id.clone());
+                        existing.push(root);
+                    } else {
+                        let has_bindings = root
+                            .get("bindings")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|bindings| !bindings.is_empty());
+                        let is_exact_file = root.get("scope").and_then(serde_json::Value::as_str)
+                            == Some("exact-file");
+                        if has_bindings || is_exact_file {
+                            let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+                            missing_bound_issues.push(spaceprune_plugin_api::HandlerIssue {
+                                code: None,
+                                level: spaceprune_plugin_api::IssueLevel::Error,
+                                message: error.to_string(),
+                                location: root
+                                    .get("path")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned),
+                                io_failure: Some(spaceprune_access::error::classify(&error)),
+                            });
+                        }
+                    }
+                }
+                if existing.is_empty() {
+                    scan_existing = false;
+                } else {
+                    *roots = existing;
+                }
+            }
+            let mut scan = if scan_existing {
+                spaceprune_plugin_filesystem::scan_readonly_strict(
+                    &task,
+                    &expected_identities,
+                    &NullProgress,
+                    context,
+                )
+                .map_err(|error| error.to_string())?
+            } else {
+                HandlerScanResult::default()
+            };
+            if !original_indices.is_empty() {
+                for item in &mut scan.items {
+                    if let Some(filtered_index) = item
+                        .opaque
+                        .get("root-index")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        && let Some(&original_index) = original_indices.get(filtered_index)
+                    {
+                        item.opaque["root-index"] = serde_json::json!(original_index);
+                    }
+                }
+            }
+            if !missing_bound_issues.is_empty() {
+                scan.issues.extend(missing_bound_issues);
+            }
+            let serialized = serde_json::to_vec(&scan).map_err(|error| error.to_string())?;
+            if serialized.len() > context.budget.output_bytes {
+                return Err("Scan output exceeded the configured byte budget.".into());
+            }
+            serde_json::to_value(scan).map_err(|error| error.to_string())
         }
         _ => Err("Unsupported native metadata operation".into()),
     }

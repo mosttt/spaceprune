@@ -117,6 +117,17 @@ pub fn inspect_directory(
     expected: Option<&DirectoryBinding>,
     context: &OperationContext,
 ) -> io::Result<DirectoryInspection> {
+    inspect_directory_with_identity(path, expected, None, context)
+}
+
+/// Same as [`inspect_directory`], also checking a pre-pinned root [`FileIdentity`] against the
+/// opened root descriptor before any child enumeration begins.
+pub fn inspect_directory_with_identity(
+    path: &Path,
+    expected: Option<&DirectoryBinding>,
+    expected_identity: Option<&FileIdentity>,
+    context: &OperationContext,
+) -> io::Result<DirectoryInspection> {
     context.check()?;
     let parent_path = path
         .parent()
@@ -138,7 +149,9 @@ pub fn inspect_directory(
         observed_bytes: 0,
         failure: None,
     };
-    if expected.is_some_and(|expected| *expected != result.binding) {
+    if expected.is_some_and(|expected| *expected != result.binding)
+        || expected_identity.is_some_and(|expected| *expected != result.binding.identity)
+    {
         return Err(changed());
     }
     let root_mount = mount(&root)?;

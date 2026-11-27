@@ -18,15 +18,23 @@ pub(super) struct MailboxConnection {
 }
 
 impl MailboxConnection {
-    pub(super) fn start(operation: &OperationContext) -> Result<Self, PermissionOutcome> {
+    pub(super) fn start(
+        operation: &OperationContext,
+        request_context: &OperationContext,
+    ) -> Result<Self, PermissionOutcome> {
         super::super::check(operation)?;
+        super::super::check(request_context)?;
         if operation.interaction == Interaction::NonInteractive
             && !spaceprune_windows_elevation::is_elevated()
         {
             return Err(PermissionOutcome::NeedsAuthorization);
         }
         let image = super::super::trust::prepare_helper(operation)?;
+        super::super::check(operation)?;
+        super::super::check(request_context)?;
         let mailbox = Mailbox::create(operation).map_err(|_| PermissionOutcome::PolicyBlocked)?;
+        super::super::check(operation)?;
+        super::super::check(request_context)?;
         let arguments = mailbox.arguments();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&cancelled);
@@ -44,7 +52,7 @@ impl MailboxConnection {
             cancelled,
             worker: Some(worker),
         };
-        if connection.wait(operation)? != "0" {
+        if connection.wait_for(operation, Some(request_context))? != "0" {
             return Err(PermissionOutcome::HelperOutdated);
         }
         Ok(connection)
@@ -71,8 +79,19 @@ impl MailboxConnection {
         &mut self,
         operation: &OperationContext,
     ) -> Result<String, PermissionOutcome> {
+        self.wait_for(operation, None)
+    }
+
+    fn wait_for(
+        &mut self,
+        operation: &OperationContext,
+        request_context: Option<&OperationContext>,
+    ) -> Result<String, PermissionOutcome> {
         loop {
             super::super::check(operation)?;
+            if let Some(request_context) = request_context {
+                super::super::check(request_context)?;
+            }
             if let Some(code) = self
                 .mailbox
                 .poll()
@@ -150,22 +169,39 @@ pub(super) enum Connection {
     Mailbox(MailboxConnection),
 }
 impl Connection {
-    pub(super) fn start(operation: &OperationContext) -> Result<Self, PermissionOutcome> {
+    pub(super) fn start(
+        operation: &OperationContext,
+        request_context: &OperationContext,
+        prefer_service: bool,
+    ) -> Result<Self, PermissionOutcome> {
         super::super::check(operation)?;
-        if !spaceprune_windows_elevation::is_packaged_msix_process()
+        super::super::check(request_context)?;
+        if prefer_service
+            && !spaceprune_windows_elevation::is_packaged_msix_process()
             && let Ok(image) = super::super::trust::trusted_helper(operation)
-            && let Some(service) =
-                crate::windows_service::ServiceConnection::try_connect(image.path(), operation)
+            && let Some(service) = crate::windows_service::ServiceConnection::try_connect(
+                image.path(),
+                operation,
+                request_context,
+            )
         {
             return Ok(Self::Service(service));
         }
-        MailboxConnection::start(operation).map(Self::Mailbox)
+        super::super::check(operation)?;
+        super::super::check(request_context)?;
+        MailboxConnection::start(operation, request_context).map(Self::Mailbox)
     }
     pub(super) fn is_alive(&mut self) -> bool {
         match self {
             Self::Service(c) => c.is_alive(),
             Self::Mailbox(c) => c.is_alive(),
         }
+    }
+    pub(super) fn is_service(&self) -> bool {
+        matches!(self, Self::Service(_))
+    }
+    pub(super) fn service_connect_lost(&self) -> bool {
+        matches!(self, Self::Service(c) if c.connect_lost())
     }
     pub(super) fn close(&mut self) -> Result<(), PermissionOutcome> {
         match self {
@@ -179,7 +215,12 @@ impl Connection {
         operation: &OperationContext,
     ) -> Result<ResponseOutcome, PermissionOutcome> {
         match self {
-            Self::Service(c) => c.measure(request, operation),
+            Self::Service(c) => c.measure(request, operation).map_err(|error| match error {
+                crate::windows_service::ExchangeError::ConnectLost => {
+                    PermissionOutcome::AuthorizationUnavailable
+                }
+                crate::windows_service::ExchangeError::Outcome(outcome) => outcome,
+            }),
             Self::Mailbox(c) => c.measure(request, operation),
         }
     }
@@ -189,7 +230,12 @@ impl Connection {
         operation: &OperationContext,
     ) -> Result<(T, bool), PermissionOutcome> {
         match self {
-            Self::Service(c) => c.scan(request, operation),
+            Self::Service(c) => c.scan(request, operation).map_err(|error| match error {
+                crate::windows_service::ExchangeError::ConnectLost => {
+                    PermissionOutcome::AuthorizationUnavailable
+                }
+                crate::windows_service::ExchangeError::Outcome(outcome) => outcome,
+            }),
             Self::Mailbox(c) => c.scan(request, operation),
         }
     }

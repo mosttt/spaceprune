@@ -39,9 +39,14 @@ use std::{
 struct SharedConnection {
     slot: Mutex<Option<Connection>>,
     requests: Arc<Requests>,
+    #[cfg(target_os = "windows")]
+    is_service: bool,
+    dropped: std::sync::atomic::AtomicBool,
 }
 impl SharedConnection {
     fn close(&self) -> Result<(), PermissionOutcome> {
+        self.dropped
+            .store(true, std::sync::atomic::Ordering::Release);
         let result = match self.slot.lock() {
             Ok(mut slot) => slot
                 .take()
@@ -67,8 +72,19 @@ pub struct MetadataService {
     login: Mutex<Option<(LoginBinding, spaceprune_access::Interaction)>>,
     broker: Arc<PermissionBroker>,
     requests: Arc<Requests>,
+    #[cfg(target_os = "windows")]
+    service_bypass_until: Arc<Mutex<Option<Instant>>>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     launcher: Option<TestLauncher>,
+}
+
+#[cfg(target_os = "windows")]
+fn service_is_bypassed(bypass: &Mutex<Option<Instant>>) -> bool {
+    bypass
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some_and(|until| Instant::now() < until)
 }
 
 impl MetadataService {
@@ -180,8 +196,21 @@ impl MetadataService {
                     .get("path")
                     .and_then(serde_json::Value::as_str)
                     .ok_or(PermissionOutcome::PolicyBlocked)?;
-                let absolute =
+                let mut absolute =
                     std::path::absolute(path).map_err(|_| PermissionOutcome::PolicyBlocked)?;
+                let requires_dir = path.ends_with('/')
+                    || path.ends_with("/.")
+                    || (cfg!(windows) && (path.ends_with('\\') || path.ends_with(r"\.")));
+                if requires_dir {
+                    let mut os = absolute.into_os_string();
+                    let encoded = os.as_encoded_bytes();
+                    let already =
+                        encoded.ends_with(b"/") || (cfg!(windows) && encoded.ends_with(b"\\"));
+                    if !already {
+                        os.push(std::path::MAIN_SEPARATOR_STR);
+                    }
+                    absolute = std::path::PathBuf::from(os);
+                }
                 root["path"] = serde_json::Value::String(
                     absolute
                         .to_str()
@@ -365,9 +394,10 @@ impl MetadataService {
         request: &PreparedRequest,
         operation: &OperationContext,
         progress: &dyn ProgressSink,
-        run: impl FnOnce(&mut Connection, &OperationContext) -> Result<T, PermissionOutcome>,
+        mut run: impl FnMut(&mut Connection, &OperationContext) -> Result<T, PermissionOutcome>,
     ) -> Result<T, PermissionOutcome> {
         check(operation)?;
+        check(&request.context)?;
         if request.context.identity() != operation.identity() {
             return Err(PermissionOutcome::PolicyBlocked);
         }
@@ -378,6 +408,13 @@ impl MetadataService {
             self.requests.reject_operation(operation);
             return Err(PermissionOutcome::Cancelled);
         }
+        let mut bounded = operation.child(
+            request
+                .context
+                .deadline
+                .saturating_duration_since(Instant::now()),
+        );
+        bounded.budget = bounded.budget.restricted(request.context.budget);
         let capability = CapabilityRequest {
             subject,
             operation_id: operation.id.clone(),
@@ -386,102 +423,176 @@ impl MetadataService {
             interaction: operation.interaction,
             reason_code: "metadata-access-denied".to_owned(),
         };
-        let lease = self
-            .broker
-            .acquire(&capability, operation, None, |_, operation| {
-                self.requests.check()?;
-                let connection = self
-                    .launch(operation, progress, request.requires_developer_handlers())
-                    .map_err(|failure| {
-                        if failure.shutdown_unconfirmed {
-                            self.requests.record_shutdown(Err(failure.outcome));
-                        }
-                        failure.outcome
-                    })?;
-                let shared = Arc::new(SharedConnection {
-                    slot: Mutex::new(Some(connection)),
-                    requests: Arc::clone(&self.requests),
-                });
-                let weak = Arc::downgrade(&shared);
-                Ok(NativeSession::new(
-                    shared,
-                    Instant::now() + Duration::from_secs(24 * 60 * 60),
-                    true,
-                )
-                .with_liveness(move || {
-                    weak.upgrade()
-                        .is_some_and(|shared| match shared.slot.try_lock() {
-                            Ok(mut slot) => slot.as_mut().is_some_and(Connection::is_alive),
-                            Err(TryLockError::WouldBlock) => true,
-                            Err(TryLockError::Poisoned(_)) => false,
+        for attempt in 0..2 {
+            #[cfg(target_os = "windows")]
+            let prefer_service = attempt == 0 && !service_is_bypassed(&self.service_bypass_until);
+            #[cfg(not(target_os = "windows"))]
+            let prefer_service = attempt == 0;
+            #[cfg(target_os = "windows")]
+            let bypass = Arc::clone(&self.service_bypass_until);
+            let lease = self
+                .broker
+                .acquire(&capability, &bounded, None, |_, acquire_op| {
+                    self.requests.check()?;
+                    check(&request.context)?;
+                    let connection = self
+                        .launch(
+                            acquire_op,
+                            &request.context,
+                            progress,
+                            request.requires_developer_handlers(),
+                            prefer_service,
+                        )
+                        .map_err(|failure| {
+                            if failure.shutdown_unconfirmed {
+                                self.requests.record_shutdown(Err(failure.outcome));
+                            }
+                            failure.outcome
+                        })?;
+                    #[cfg(target_os = "windows")]
+                    let is_service = connection.is_service();
+                    let shared = Arc::new(SharedConnection {
+                        slot: Mutex::new(Some(connection)),
+                        requests: Arc::clone(&self.requests),
+                        #[cfg(target_os = "windows")]
+                        is_service,
+                        dropped: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    let weak = Arc::downgrade(&shared);
+                    Ok(NativeSession::new(
+                        shared,
+                        Instant::now() + Duration::from_secs(24 * 60 * 60),
+                        true,
+                    )
+                    .with_liveness(move || {
+                        weak.upgrade().is_some_and(|shared| {
+                            if shared.dropped.load(std::sync::atomic::Ordering::Acquire) {
+                                return false;
+                            }
+                            #[cfg(target_os = "windows")]
+                            if shared.is_service && service_is_bypassed(&bypass) {
+                                return false;
+                            }
+                            match shared.slot.try_lock() {
+                                Ok(mut slot) => slot.as_mut().is_some_and(Connection::is_alive),
+                                Err(TryLockError::WouldBlock) => true,
+                                Err(TryLockError::Poisoned(_)) => false,
+                            }
                         })
-                }))
-            })?;
-        let shared = lease
-            .native::<SharedConnection>()
-            .ok_or(PermissionOutcome::AuthorizationUnavailable)?;
-        let mut slot = lock(&shared, operation)?;
-        if !lease.covers(&capability, &self.broker) {
-            return Err(PermissionOutcome::AuthorizationUnavailable);
-        }
-        #[cfg(target_os = "linux")]
-        if request.requires_developer_handlers()
-            && slot
-                .as_ref()
-                .is_some_and(|connection| !connection.supports_developer_handlers)
-        {
-            // Prepare the new capability first; missing bundles leave an existing v1 read
-            // session usable for filesystem and Snapper requests.
-            #[cfg(test)]
-            let mocked = self.launcher.is_some();
-            #[cfg(not(test))]
-            let mocked = false;
-            if !mocked {
-                spaceprune_access::helper::ensure_helper_with_handler_requirement(
-                    spaceprune_access::helper::HelperKind::Metadata,
-                    operation,
-                    &|active| progress.set_input_active(active),
-                    true,
-                )?;
-            }
-            if let Some(mut previous) = slot.take() {
-                let closed = previous.close();
-                self.requests.record_shutdown(closed);
-                closed?;
-            }
-            *slot = Some(self.launch(operation, progress, true).map_err(|failure| {
-                if failure.shutdown_unconfirmed {
-                    self.requests.record_shutdown(Err(failure.outcome));
+                    }))
+                })?;
+            let shared = lease
+                .native::<SharedConnection>()
+                .ok_or(PermissionOutcome::AuthorizationUnavailable)?;
+            let mut slot = lock(&shared, &bounded, &request.context)?;
+            if !lease.covers(&capability, &self.broker) {
+                if attempt == 0
+                    && !login.is_revoked()
+                    && self.requests.check().is_ok()
+                    && shared.dropped.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    drop(slot);
+                    continue;
                 }
-                failure.outcome
-            })?);
-        }
-        let result = run(
-            slot.as_mut()
-                .ok_or(PermissionOutcome::AuthorizationUnavailable)?,
-            operation,
-        );
-        if result.is_err() {
-            let _ = request.cancel();
-            if let Some(mut connection) = slot.take() {
-                self.requests.record_shutdown(connection.close());
+                #[cfg(target_os = "windows")]
+                if attempt == 0
+                    && shared.is_service
+                    && service_is_bypassed(&self.service_bypass_until)
+                {
+                    drop(slot);
+                    continue;
+                }
+                return Err(PermissionOutcome::AuthorizationUnavailable);
             }
+            #[cfg(target_os = "linux")]
+            if request.requires_developer_handlers()
+                && slot
+                    .as_ref()
+                    .is_some_and(|connection| !connection.supports_developer_handlers)
+            {
+                // Prepare the new capability first; missing bundles leave an existing v1 read
+                // session usable for filesystem and Snapper requests.
+                #[cfg(test)]
+                let mocked = self.launcher.is_some();
+                #[cfg(not(test))]
+                let mocked = false;
+                if !mocked {
+                    spaceprune_access::helper::ensure_helper_with_handler_requirement(
+                        spaceprune_access::helper::HelperKind::Metadata,
+                        operation,
+                        &|active| progress.set_input_active(active),
+                        true,
+                    )?;
+                }
+                if let Some(mut previous) = slot.take() {
+                    let closed = previous.close();
+                    self.requests.record_shutdown(closed);
+                    closed?;
+                }
+                *slot = Some(
+                    self.launch(operation, &request.context, progress, true, prefer_service)
+                        .map_err(|failure| {
+                            if failure.shutdown_unconfirmed {
+                                self.requests.record_shutdown(Err(failure.outcome));
+                            }
+                            failure.outcome
+                        })?,
+                );
+            }
+            let result = run(
+                slot.as_mut()
+                    .ok_or(PermissionOutcome::AuthorizationUnavailable)?,
+                operation,
+            );
+            if result.is_err() {
+                let retry_after_service_loss = attempt == 0
+                    && matches!(result, Err(PermissionOutcome::AuthorizationUnavailable))
+                    && slot.as_ref().is_some_and(Connection::service_connect_lost);
+                #[cfg(target_os = "windows")]
+                if retry_after_service_loss && let Ok(mut guard) = self.service_bypass_until.lock()
+                {
+                    *guard = Some(Instant::now() + Duration::from_secs(5));
+                }
+                if !retry_after_service_loss {
+                    let _ = request.cancel();
+                }
+                shared
+                    .dropped
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if let Some(mut connection) = slot.take() {
+                    self.requests.record_shutdown(connection.close());
+                }
+                if retry_after_service_loss {
+                    drop(slot);
+                    continue;
+                }
+            }
+            return result;
         }
-        result
+        Err(PermissionOutcome::AuthorizationUnavailable)
     }
 
     fn launch(
         &self,
         operation: &OperationContext,
+        request_context: &OperationContext,
         progress: &dyn ProgressSink,
         requires_developer_handlers: bool,
+        prefer_service: bool,
     ) -> Result<Connection, StartupFailure> {
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         if let Some(launcher) = &self.launcher {
+            let _ = (request_context, prefer_service);
             let _input = spaceprune_plugin_api::ProgressInputGuard::new(progress);
             return launcher(operation);
         }
-        Connection::start(operation, progress, requires_developer_handlers)
+        Connection::start(
+            operation,
+            request_context,
+            progress,
+            requires_developer_handlers,
+            prefer_service,
+        )
     }
 }
 
@@ -500,9 +611,11 @@ fn release_connections(
 fn lock<'a>(
     shared: &'a SharedConnection,
     operation: &OperationContext,
+    request_context: &OperationContext,
 ) -> Result<MutexGuard<'a, Option<Connection>>, PermissionOutcome> {
     loop {
         check(operation)?;
+        check(request_context)?;
         match shared.slot.try_lock() {
             Ok(slot) => return Ok(slot),
             Err(TryLockError::Poisoned(_)) => {

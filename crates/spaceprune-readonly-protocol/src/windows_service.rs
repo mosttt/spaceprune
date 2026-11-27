@@ -11,7 +11,11 @@ use spaceprune_access::PermissionOutcome;
 use spaceprune_windows_elevation::*;
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +25,30 @@ const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 const HEADROOM: usize = 64 * 1024;
 const REQUEST_FRAME_LIMIT: usize = MAX_REQUEST_BYTES + HEADROOM;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_GRACE: Duration = Duration::from_millis(200);
+const MAX_INFLIGHT_WORKERS: usize = 4;
+
+pub(crate) enum ExchangeError {
+    ConnectLost,
+    Outcome(PermissionOutcome),
+}
+
+struct InflightGuard(Arc<AtomicUsize>);
+impl InflightGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_INFLIGHT_WORKERS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(counter)))
+    }
+}
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -80,24 +108,82 @@ fn serve(stop: &AtomicBool, ready: fn() -> Result<(), u32>) -> Result<(), u32> {
     allow_service_identity_query(&sid).map_err(|_| 5u32)?;
     let win32_error = |error: std::io::Error| error.raw_os_error().unwrap_or(1) as u32;
     let pipe = LocalPipe::create_service(READONLY_SERVICE_PIPE, &sid).map_err(win32_error)?;
+    let inflight = Arc::new(AtomicUsize::new(0));
     ready()?;
     while !stop.load(Ordering::Acquire) {
         if !pipe.poll_connected().map_err(win32_error)? {
             thread::sleep(Duration::from_millis(10));
             continue;
         }
-        if pipe
+        // Re-verify the persisted authorization on every connection so an account switch or
+        // uninstall never allows a stale service process to continue serving the previous SID.
+        let still_authorized =
+            read_readonly_service_config().is_some_and(|(live_sid, live_path)| {
+                live_sid == sid
+                    && std::fs::canonicalize(live_path).ok().as_deref() == Some(helper.path())
+            });
+        if !still_authorized {
+            pipe.disconnect();
+            break;
+        }
+        let peer_ok = pipe
             .peer_process_id()
-            .is_ok_and(|pid| verify_process_peer(pid, &sid, Some(&signer), None))
-        {
-            let _ = handle_request(&pipe, stop);
+            .is_ok_and(|pid| verify_peer_bounded(pid, &sid, &signer, &pipe, stop, &inflight));
+        if peer_ok {
+            let _ = handle_request(&pipe, stop, &inflight);
         }
         pipe.disconnect();
     }
     Ok(())
 }
 
-fn handle_request(pipe: &LocalPipe, stop: &AtomicBool) -> Result<(), HelperError> {
+fn verify_peer_bounded(
+    pid: u32,
+    sid: &str,
+    signer: &[u8],
+    pipe: &LocalPipe,
+    stop: &AtomicBool,
+    inflight: &Arc<AtomicUsize>,
+) -> bool {
+    let Some(guard) = InflightGuard::try_acquire(inflight) else {
+        return false;
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    let sid = sid.to_owned();
+    let signer = signer.to_vec();
+    if thread::Builder::new()
+        .name("spaceprune-peer-verify".into())
+        .spawn(move || {
+            let _guard = guard;
+            let ok = verify_process_peer(pid, &sid, Some(&signer), None);
+            let _ = tx.send(ok);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(ok) => return ok,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::Acquire)
+                    || !pipe.is_connected()
+                    || Instant::now() >= deadline
+                {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn handle_request(
+    pipe: &LocalPipe,
+    stop: &AtomicBool,
+    inflight: &Arc<AtomicUsize>,
+) -> Result<(), HelperError> {
     let expires = Instant::now() + CONNECT_TIMEOUT;
     let stopped = || stop.load(Ordering::Acquire) || !pipe.is_connected();
     let envelope: ServiceRequestEnvelope = read_frame(pipe, REQUEST_FRAME_LIMIT, || {
@@ -124,7 +210,7 @@ fn handle_request(pipe: &LocalPipe, stop: &AtomicBool) -> Result<(), HelperError
             operation,
             body,
         } => {
-            handle_payload(pipe, stop, operation, body)?;
+            handle_payload(pipe, stop, inflight, operation, body)?;
         }
         _ => return Err(HelperError),
     }
@@ -139,24 +225,42 @@ fn handle_request(pipe: &LocalPipe, stop: &AtomicBool) -> Result<(), HelperError
 fn handle_payload(
     pipe: &LocalPipe,
     stop: &AtomicBool,
+    inflight: &Arc<AtomicUsize>,
     transfer: OperationTransfer,
     body: Value,
 ) -> Result<(), HelperError> {
     let operation =
         OperationContext::from_transfer(&transfer, REQUEST_LIFETIME, ResourceBudget::workflow())
             .map_err(|_| HelperError)?;
-    let result = thread::scope(|scope| {
-        let worker =
-            scope.spawn(|| crate::worker::execute_authenticated_payload(&body, &operation));
-        while !worker.is_finished() {
-            if stop.load(Ordering::Acquire) || !pipe.is_connected() || operation.check().is_err() {
-                operation.cancellation.cancel();
-                break;
+    let guard = InflightGuard::try_acquire(inflight).ok_or(HelperError)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker_op = operation.clone();
+    thread::Builder::new()
+        .name("spaceprune-service-worker".into())
+        .spawn(move || {
+            let _guard = guard;
+            let outcome = crate::worker::execute_authenticated_payload(&body, &worker_op);
+            let _ = tx.send(outcome);
+        })
+        .map_err(|_| HelperError)?;
+    let result = loop {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(outcome) => break outcome,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Err(HelperError),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::Acquire)
+                    || !pipe.is_connected()
+                    || operation.check().is_err()
+                {
+                    operation.cancellation.cancel();
+                    // Allow cooperative cancellation a brief bounded grace window, then release
+                    // the listener so stalled filesystem I/O cannot block shutdown or new requests.
+                    let _ = rx.recv_timeout(CANCEL_GRACE);
+                    return Err(HelperError);
+                }
             }
-            thread::sleep(Duration::from_millis(10));
         }
-        worker.join().map_err(|_| HelperError)?
-    });
+    };
     let budget = RESPONSE_LIMIT.min(operation.budget.output_bytes);
     let result = result.and_then(|body| {
         framing::payload_fits(&body, budget)
@@ -177,14 +281,19 @@ fn handle_payload(
 
 pub(crate) struct ServiceConnection {
     expected_helper: PathBuf,
+    alive: bool,
 }
 impl ServiceConnection {
     pub(crate) fn try_connect(
         expected_helper: &Path,
         operation: &OperationContext,
+        request_context: &OperationContext,
     ) -> Option<Self> {
         operation.check().ok()?;
+        request_context.check().ok()?;
+        let self_exe = std::env::current_exe().ok()?;
         if is_packaged_msix_process()
+            || !is_admin_protected_executable(&self_exe)
             || query_readonly_service_status(Some(expected_helper), Some(&current_user_sid().ok()?))
                 .state
                 != ReadonlyServiceState::Running
@@ -192,15 +301,28 @@ impl ServiceConnection {
             return None;
         }
         let signer = executable_signer_cert_der(expected_helper)?;
-        if executable_signer_cert_der(&std::env::current_exe().ok()?).as_ref() != Some(&signer) {
+        if executable_signer_cert_der(&self_exe).as_ref() != Some(&signer) {
             return None;
         }
         let session = Self {
             expected_helper: expected_helper.to_owned(),
+            alive: true,
         };
-        let bounded = operation.child(CONNECT_TIMEOUT);
-        let stopped = || bounded.check().is_err();
-        let pipe = session.connect(stopped)?;
+        // Wait for a busy pipe up to the tighter of the parent operation and prepared request
+        // deadlines/cancellations so an in-progress scan does not make a healthy service appear
+        // unavailable while never outliving the prepared request; once connected, apply
+        // CONNECT_TIMEOUT to the Ping/Pong handshake itself.
+        let mut bounded_wait = operation.child(
+            request_context
+                .deadline
+                .saturating_duration_since(Instant::now()),
+        );
+        bounded_wait.budget = bounded_wait.budget.restricted(request_context.budget);
+        let pipe = session.connect(|| {
+            bounded_wait.check().is_err() || request_context.cancellation.is_cancelled()
+        })?;
+        let bounded = bounded_wait.child(CONNECT_TIMEOUT);
+        let stopped = || bounded.check().is_err() || request_context.cancellation.is_cancelled();
         write_frame(
             &pipe,
             &ServiceRequestEnvelope::<Value>::Ping {
@@ -220,8 +342,9 @@ impl ServiceConnection {
     }
 
     fn connect(&self, stopped: impl Fn() -> bool) -> Option<LocalPipe> {
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        while !stopped() && Instant::now() < deadline {
+        // Respect the caller's operation deadline (`stopped`) across ERROR_PIPE_BUSY retries so a
+        // healthy busy service running a multi-second scan does not trigger spurious UAC fallback.
+        while !stopped() {
             match LocalPipe::connect_service(READONLY_SERVICE_PIPE) {
                 Ok(pipe) => {
                     return verify_process_peer(
@@ -243,48 +366,57 @@ impl ServiceConnection {
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        current_user_sid().is_ok_and(|sid| {
-            query_readonly_service_status(Some(&self.expected_helper), Some(&sid)).state
-                == ReadonlyServiceState::Running
-        })
+        self.alive
+            && current_user_sid().is_ok_and(|sid| {
+                query_readonly_service_status(Some(&self.expected_helper), Some(&sid)).state
+                    == ReadonlyServiceState::Running
+            })
+    }
+
+    pub(crate) fn connect_lost(&self) -> bool {
+        !self.alive
     }
 
     fn exchange<T: DeserializeOwned>(
-        &self,
+        &mut self,
         request: &PreparedRequest,
         operation: &OperationContext,
-    ) -> Result<T, PermissionOutcome> {
-        exchange_request(request, operation, |stopped| self.connect(stopped))
+    ) -> Result<T, ExchangeError> {
+        let result = exchange_request(request, operation, |stopped| self.connect(stopped));
+        if matches!(result, Err(ExchangeError::ConnectLost)) {
+            self.alive = false;
+        }
+        result
     }
     pub(crate) fn measure(
         &mut self,
         request: &PreparedRequest,
         operation: &OperationContext,
-    ) -> Result<crate::ResponseOutcome, PermissionOutcome> {
+    ) -> Result<crate::ResponseOutcome, ExchangeError> {
         let response: crate::HelperResponse = self.exchange(request, operation)?;
         if response.operation != operation.identity() {
-            return Err(PermissionOutcome::HelperUntrusted);
+            return Err(ExchangeError::Outcome(PermissionOutcome::HelperUntrusted));
         }
         crate::validate_response(response, &request.source_id, &request.nonce)
-            .map_err(|_| PermissionOutcome::PolicyBlocked)
+            .map_err(|_| ExchangeError::Outcome(PermissionOutcome::PolicyBlocked))
     }
     pub(crate) fn scan<T: serde::de::DeserializeOwned>(
         &mut self,
         request: &PreparedRequest,
         operation: &OperationContext,
-    ) -> Result<(T, bool), PermissionOutcome> {
+    ) -> Result<(T, bool), ExchangeError> {
         let response: crate::TaskScanResponse<T> = self.exchange(request, operation)?;
         if response.schema_version != crate::REQUEST_SCHEMA_VERSION
             || response.operation != operation.identity()
             || response.source_id != request.source_id
             || response.nonce != request.nonce
         {
-            return Err(PermissionOutcome::HelperUntrusted);
+            return Err(ExchangeError::Outcome(PermissionOutcome::HelperUntrusted));
         }
         response
             .result
             .map(|result| (result, response.cancelled))
-            .map_err(|_| PermissionOutcome::AuthorizationUnavailable)
+            .map_err(|_| ExchangeError::Outcome(PermissionOutcome::AuthorizationUnavailable))
     }
 }
 
@@ -292,7 +424,7 @@ fn exchange_request<T: DeserializeOwned>(
     request: &PreparedRequest,
     operation: &OperationContext,
     connect: impl FnOnce(&dyn Fn() -> bool) -> Option<LocalPipe>,
-) -> Result<T, PermissionOutcome> {
+) -> Result<T, ExchangeError> {
     let mut bounded = operation.child(
         request
             .context
@@ -311,34 +443,59 @@ fn exchange_request<T: DeserializeOwned>(
             _ => PermissionOutcome::AuthorizationUnavailable,
         }
     };
-    let pipe = connect(&stopped).ok_or_else(failure)?;
+    let pipe = connect(&stopped).ok_or_else(|| match failure() {
+        PermissionOutcome::AuthorizationUnavailable => ExchangeError::ConnectLost,
+        other => ExchangeError::Outcome(other),
+    })?;
     let envelope = ServiceRequestEnvelope::Request {
         protocol_version: SERVICE_PROTOCOL_VERSION,
-        operation: bounded.transfer().map_err(|_| failure())?,
+        operation: bounded
+            .transfer()
+            .map_err(|_| ExchangeError::Outcome(failure()))?,
         body: &request.descriptor,
     };
-    write_frame(&pipe, &envelope, REQUEST_FRAME_LIMIT, stopped).map_err(|_| failure())?;
+    let is_disconnect = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::NotConnected
+        ) || matches!(error.raw_os_error(), Some(109 | 232 | 233))
+    };
+    let map_io_error = |error: std::io::Error| match failure() {
+        PermissionOutcome::AuthorizationUnavailable if is_disconnect(&error) => {
+            ExchangeError::ConnectLost
+        }
+        other => ExchangeError::Outcome(other),
+    };
+    write_frame(&pipe, &envelope, REQUEST_FRAME_LIMIT, stopped).map_err(map_io_error)?;
     let response: ServiceResponseEnvelope = read_frame(
         &pipe,
         RESPONSE_LIMIT.min(bounded.budget.output_bytes) + HEADROOM,
         stopped,
     )
-    .map_err(|_| failure())?;
+    .map_err(map_io_error)?;
     drop(pipe);
     if stopped() {
-        return Err(failure());
+        return Err(ExchangeError::Outcome(failure()));
     }
     if response.protocol_version != SERVICE_PROTOCOL_VERSION
         || !response.ok
         || response.error.is_some()
     {
-        return Err(PermissionOutcome::AuthorizationUnavailable);
+        return Err(ExchangeError::Outcome(
+            PermissionOutcome::AuthorizationUnavailable,
+        ));
     }
-    let body = response.body.ok_or(PermissionOutcome::HelperUntrusted)?;
+    let body = response
+        .body
+        .ok_or(ExchangeError::Outcome(PermissionOutcome::HelperUntrusted))?;
     if !framing::payload_fits(&body, RESPONSE_LIMIT.min(bounded.budget.output_bytes)) {
-        return Err(PermissionOutcome::HelperUntrusted);
+        return Err(ExchangeError::Outcome(PermissionOutcome::HelperUntrusted));
     }
-    serde_json::from_value(body).map_err(|_| PermissionOutcome::HelperUntrusted)
+    serde_json::from_value(body)
+        .map_err(|_| ExchangeError::Outcome(PermissionOutcome::HelperUntrusted))
 }
 
 #[cfg(test)]
@@ -360,13 +517,16 @@ mod tests {
         let server = LocalPipe::create(&name).unwrap();
         let client = LocalPipe::connect_service(&name).unwrap();
         assert!(server.poll_connected().unwrap());
+        let inflight = Arc::new(AtomicUsize::new(0));
         thread::scope(|scope| {
             let reply = scope.spawn(|| {
-                handle_request(&server, &AtomicBool::new(false)).unwrap();
+                handle_request(&server, &AtomicBool::new(false), &inflight).unwrap();
                 server.disconnect();
             });
             let response: crate::HelperResponse =
-                exchange_request(&request, &operation, |_| Some(client)).unwrap();
+                exchange_request(&request, &operation, |_| Some(client))
+                    .ok()
+                    .unwrap();
             assert_eq!(response.operation, operation.identity());
             assert!(matches!(
                 crate::validate_response(response, &request.source_id, &request.nonce),
@@ -403,9 +563,57 @@ mod tests {
             let _: ServiceRequestEnvelope =
                 read_frame(&server, REQUEST_FRAME_LIMIT, || operation.check().is_err()).unwrap();
             request.cancel().unwrap();
-            assert_eq!(exchange.join().unwrap(), Err(PermissionOutcome::Cancelled));
+            assert!(matches!(
+                exchange.join().unwrap(),
+                Err(ExchangeError::Outcome(PermissionOutcome::Cancelled))
+            ));
             assert!(operation.check().is_ok());
             assert!(!server.is_connected());
+        });
+    }
+
+    #[test]
+    fn connect_loss_before_send_distinguishes_fallback_from_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let operation = OperationContext::default().child(Duration::from_secs(10));
+        let request = PreparedRequest::create_navigation_boundary(
+            "navigation-boundary-0123456789abcdef0123456789abcdef",
+            root.path(),
+        )
+        .unwrap()
+        .with_operation(&operation)
+        .unwrap();
+        assert!(matches!(
+            exchange_request::<Value>(&request, &operation, |_| None),
+            Err(ExchangeError::ConnectLost)
+        ));
+    }
+
+    #[test]
+    fn disconnect_mid_exchange_triggers_connect_lost_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let operation = OperationContext::default().child(Duration::from_secs(10));
+        let request = PreparedRequest::create_navigation_boundary(
+            "navigation-boundary-0123456789abcdef0123456789abcdef",
+            root.path(),
+        )
+        .unwrap()
+        .with_operation(&operation)
+        .unwrap();
+        let name = format!(r"\\.\pipe\SpacePrune.drop-test.{}", std::process::id());
+        let server = LocalPipe::create(&name).unwrap();
+        let client = LocalPipe::connect_service(&name).unwrap();
+        assert!(server.poll_connected().unwrap());
+        thread::scope(|scope| {
+            let exchange =
+                scope.spawn(|| exchange_request::<Value>(&request, &operation, |_| Some(client)));
+            let _: ServiceRequestEnvelope =
+                read_frame(&server, REQUEST_FRAME_LIMIT, || operation.check().is_err()).unwrap();
+            server.disconnect();
+            assert!(matches!(
+                exchange.join().unwrap(),
+                Err(ExchangeError::ConnectLost)
+            ));
         });
     }
 
@@ -413,6 +621,7 @@ mod tests {
     fn ping_checks_protocol_before_releasing_the_listener() {
         let name = format!(r"\\.\pipe\SpacePrune.ping-test.{}", std::process::id());
         let server = LocalPipe::create(&name).unwrap();
+        let inflight = Arc::new(AtomicUsize::new(0));
         for version in [SERVICE_PROTOCOL_VERSION + 1, SERVICE_PROTOCOL_VERSION] {
             assert!(!server.poll_connected().unwrap());
             let client = LocalPipe::connect_service(&name).unwrap();
@@ -420,7 +629,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             thread::scope(|scope| {
                 let service = scope.spawn(|| {
-                    let result = handle_request(&server, &stop);
+                    let result = handle_request(&server, &stop, &inflight);
                     server.disconnect();
                     result
                 });

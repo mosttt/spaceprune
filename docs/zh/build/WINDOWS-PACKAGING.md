@@ -89,7 +89,7 @@ python3 scripts/windows-native-package.py prepare \
 
 固定位置是系统 `ProgramFiles64Folder/SpacePruneNative/native-7-6-<payload-digest>/`。代次摘要包含架构、能力角色、协议、签名 EXE 和许可证材料；不接受外部输入选择安装目录。不同代次可以并存，不覆盖或终止仍在运行的旧代次。MSI 不含自定义动作、服务注册或旧代次删除动作。
 
-Windows 的 metadata v7 / cleanup v5 是登录绑定的引导与 IPC 协议；读取 payload 仍为 v6，已确认清理 grant 仍为 v4，Linux/macOS 的能力探针不变。旧 Windows v6/v4 组件无法通过新探针，在原操作中按既有流程自动准备随包新版，再重新验证，不复用旧授权会话。
+Windows 的 metadata v7 / cleanup v6 是登录绑定的引导与 IPC 协议；读取 payload 仍为 v6，已确认清理 grant 仍为 v4，Linux/macOS 的能力探针不变。旧 Windows v6/v4 组件无法通过新探针，在原操作中按既有流程自动准备随包新版，再重新验证，不复用旧授权会话。
 
 许可证目录只保留本仓库 LICENSE、Rust 依赖和标准库 notice。打包前用许可证检查脚本核对生成输入和完整文本；保留原始字节，避免 Windows 行尾转换改变签名包身份。无需另行携带许可 `.sha256` 文件。
 
@@ -113,7 +113,7 @@ Windows 的 metadata v7 / cleanup v5 是登录绑定的引导与 IPC 协议；�
 
 只有安装结束、组件重新通过签名/摘要/ACL/协议检查后才继续原操作。安装批准不等于读取或删除批准；读取与已确认清理仍分别建立原有 UAC 会话。此流程不提供手动升级引导，也不终止正在使用旧代次的清理。
 
-CLI 的 `authorization status/install` 命令目前仅支持 Linux，不是 Windows 的手动准备入口。Windows 使用上述随包 MSI 的按需安装流程。需要卸载测试用原生代次时，先确认没有 CLI 或其他宿主仍在使用它，再通过对应 MSI／Windows“已安装的应用”卸载 `SpacePrune Native Components`；不要手工删除 Program Files 中的代次目录。
+CLI 的 `authorization status/install` 命令目前仅支持 Linux，不是 Windows 的手动准备入口。Windows 使用上述随包 MSI 的按需安装流程。需要卸载测试用原生代次时，若此前启用了可选的 `SpacePruneReadonlyService`，请先停止并注销该只读服务（避免 SCM 残留指向已删除 helper 的配置），并确认没有 CLI 或其他宿主仍在使用它，再通过对应 MSI／Windows“已安装的应用”卸载 `SpacePrune Native Components`；不要手工删除 Program Files 中的代次目录。
 
 ## 登录隔离与取消
 

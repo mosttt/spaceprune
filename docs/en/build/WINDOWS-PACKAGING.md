@@ -90,7 +90,7 @@ This can run across platforms without executing helpers, WiX, or Windows Install
 
 The fixed location is system `ProgramFiles64Folder/SpacePruneNative/native-7-6-<payload-digest>/`. The generation digest includes architecture, capability roles, protocols, signed EXEs, and license materials. External inputs cannot choose the installation directory. Generations can coexist without overwriting or terminating an active older generation. The MSI contains no custom actions, service registration, or old-generation removal actions.
 
-Windows metadata v7 / cleanup v5 are login-bound bootstrap and IPC protocols. The read payload remains v6 and the confirmed cleanup grant remains v4; Linux/macOS capability probes are unchanged. Older Windows v6/v4 components fail the new probe, so the existing operation prepares the bundled version and revalidates it without reusing old authorization sessions.
+Windows metadata v7 / cleanup v6 are login-bound bootstrap and IPC protocols. The read payload remains v6 and the confirmed cleanup grant remains v4; Linux/macOS capability probes are unchanged. Older Windows v6/v4 components fail the new probe, so the existing operation prepares the bundled version and revalidates it without reusing old authorization sessions.
 
 The license directory retains this repository's LICENSE and Rust dependency/standard-library notices. Before packaging, run the license scripts to compare the generated inputs and complete text. Preserve original bytes so Windows line-ending conversion does not change signed package identity. Separate license `.sha256` files are not required.
 
@@ -114,7 +114,7 @@ Cancellation or parent disconnection closes the control pipe. The Installer prog
 
 The original operation resumes only after installation finishes and components pass signature/digest/ACL/protocol checks again. Installation approval is separate from read or deletion approval; reading and confirmed cleanup still establish separate UAC sessions. This flow needs no manual upgrade guidance and does not terminate cleanup using an older generation.
 
-CLI `authorization status/install` currently supports Linux only; it is not a Windows manual-preparation entry point. Windows uses on-demand installation of the bundled MSI. To remove a test native generation, first ensure no CLI or other host still uses it, then uninstall `SpacePrune Native Components` through its MSI or Windows Installed apps. Do not manually delete generation directories from Program Files.
+CLI `authorization status/install` currently supports Linux only; it is not a Windows manual-preparation entry point. Windows uses on-demand installation of the bundled MSI. To remove a test native generation, first stop and unregister the optional `SpacePruneReadonlyService` if it was enabled (so SCM does not keep pointing to a removed helper) and ensure no CLI or other host still uses it, then uninstall `SpacePrune Native Components` through its MSI or Windows Installed apps. Do not manually delete generation directories from Program Files.
 
 ## Login isolation and cancellation
 

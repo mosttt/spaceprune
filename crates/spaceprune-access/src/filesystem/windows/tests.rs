@@ -181,3 +181,13 @@ fn confirmed_readonly_file_is_removed_without_changing_another_links_attributes(
     assert!(kept_readonly);
     assert_eq!(fs::read(other).unwrap(), b"fixture");
 }
+
+#[test]
+fn no_follow_directory_rejects_embedded_nul_in_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = dir.path().as_os_str().to_os_string();
+    raw.push("\0ignored");
+    let invalid = Path::new(&raw);
+    assert!(crate::filesystem::NoFollowDirectory::open(invalid).is_err());
+    assert!(crate::filesystem::NoFollowDirectory::open_strict(invalid).is_err());
+}

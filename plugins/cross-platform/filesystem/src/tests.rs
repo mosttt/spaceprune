@@ -507,3 +507,161 @@ fn direct_children_keep_directory_selection_atomic_and_respect_nested_exclusions
     assert!(!files.path().join("child/later.log").exists());
     assert!(files.path().join("new-sibling.txt").exists());
 }
+
+#[test]
+fn output_budget_aborts_before_collapsing_partially_enumerated_excluded_directory() {
+    let files = tempdir().unwrap();
+    let dir = files.path().join("mixed");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("keep.txt"), b"must stay excluded").unwrap();
+    for index in 0..32 {
+        fs::write(dir.join(format!("item-{index:02}.log")), b"payload").unwrap();
+    }
+    let task = spaceprune_plugin_api::TaskRequest {
+        module_id: "logs".into(),
+        task_id: "budget".into(),
+        name: "Budgeted scan".into(),
+        handler_id: "builtin.filesystem/paths".into(),
+        options: json!({
+            "roots": [{
+                "path": files.path(),
+                "include": ["**"],
+                "exclude": ["**/keep.txt"]
+            }],
+            "files": true,
+            "directories": true
+        }),
+        recommend: json!({}),
+        tags: vec![],
+    };
+    let mut context = OperationContext::default();
+    context.budget.output_bytes = 512;
+    let error = crate::scan_readonly(&task, &NullProgress, &context).expect_err(
+        "tight output budget must abort instead of returning partial or collapsed items",
+    );
+    assert_eq!(error.code, "output-budget-exceeded");
+    assert_eq!(
+        fs::read(dir.join("keep.txt")).unwrap(),
+        b"must stay excluded"
+    );
+}
+
+#[test]
+fn collapsible_directory_with_nonmatching_exclude_does_not_fail_output_budget() {
+    let files = tempdir().unwrap();
+    let dir = files.path().join("collapsible");
+    fs::create_dir(&dir).unwrap();
+    for index in 0..48 {
+        fs::write(dir.join(format!("entry-{index:02}.log")), b"payload").unwrap();
+    }
+    let task = spaceprune_plugin_api::TaskRequest {
+        module_id: "logs".into(),
+        task_id: "collapse".into(),
+        name: "Collapsible scan".into(),
+        handler_id: "builtin.filesystem/paths".into(),
+        options: json!({
+            "roots": [{
+                "path": files.path(),
+                "include": ["**"],
+                "exclude": ["**/never-present.keep"]
+            }],
+            "files": true,
+            "directories": true
+        }),
+        recommend: json!({}),
+        tags: vec![],
+    };
+    let baseline = crate::scan_readonly(&task, &NullProgress, &OperationContext::default())
+        .expect("unbounded scan succeeds");
+    assert_eq!(baseline.items.len(), 1);
+    let exact_size = serde_json::to_vec(&baseline).unwrap().len();
+
+    let mut exact_context = OperationContext::default();
+    exact_context.budget.output_bytes = exact_size;
+    let exact = crate::scan_readonly(&task, &NullProgress, &exact_context)
+        .expect("single collapsed directory fits in exact output budget");
+    assert_eq!(exact.items.len(), 1);
+
+    let mut too_small = OperationContext::default();
+    too_small.budget.output_bytes = exact_size - 1;
+    let err = crate::scan_readonly(&task, &NullProgress, &too_small)
+        .expect_err("one byte below exact serialized JSON length must fail");
+    assert_eq!(err.code, "output-budget-exceeded");
+}
+
+#[test]
+fn overlapping_roots_do_not_double_charge_output_budget() {
+    let files = tempdir().unwrap();
+    let shared = files.path().join("cache.log");
+    fs::write(&shared, b"payload").unwrap();
+    let task = spaceprune_plugin_api::TaskRequest {
+        module_id: "logs".into(),
+        task_id: "overlap".into(),
+        name: "Overlapping roots".into(),
+        handler_id: "builtin.filesystem/paths".into(),
+        options: json!({
+            "roots": [
+                {"path": files.path(), "include": ["*.log"]},
+                {"path": files.path(), "include": ["*.log"]},
+                {"path": files.path(), "include": ["*.log"]}
+            ],
+            "files": true,
+            "directories": false
+        }),
+        recommend: json!({}),
+        tags: vec![],
+    };
+    let baseline = crate::scan_readonly(&task, &NullProgress, &OperationContext::default())
+        .expect("overlapping roots succeed");
+    assert_eq!(baseline.items.len(), 1);
+    let exact_size = serde_json::to_vec(&baseline).unwrap().len();
+    let mut context = OperationContext::default();
+    context.budget.output_bytes = exact_size;
+    let deduplicated = crate::scan_readonly(&task, &NullProgress, &context)
+        .expect("deduplicated overlapping roots must fit exact budget without double charging");
+    assert_eq!(deduplicated.items.len(), 1);
+}
+
+#[test]
+fn deep_clean_subtree_crossing_recursion_cutoff_still_collapses_cleanly() {
+    let files = tempdir().unwrap();
+    // Place the excluded sibling well below MAX_SELECTION_RECURSION_DEPTH (8) so collapsing
+    // `clean_deep` directly exercises post-order collapsing inside `collect_deep_iterative`.
+    let mut pivot = files.path().to_path_buf();
+    for level in 0..35 {
+        pivot = pivot.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&pivot).unwrap();
+    fs::write(pivot.join("keep.txt"), b"excluded sibling").unwrap();
+    let clean_deep = pivot.join("clean_deep");
+    let mut deep = clean_deep.clone();
+    for level in 36..40 {
+        deep = deep.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("leaf.log"), b"deep payload").unwrap();
+
+    let task = spaceprune_plugin_api::TaskRequest {
+        module_id: "logs".into(),
+        task_id: "deep".into(),
+        name: "Deep tree collapse".into(),
+        handler_id: "builtin.filesystem/paths".into(),
+        options: json!({
+            "roots": [{
+                "path": files.path(),
+                "include": ["**"],
+                "exclude": ["**/keep.txt"]
+            }],
+            "files": true,
+            "directories": true
+        }),
+        recommend: json!({}),
+        tags: vec![],
+    };
+    let report = crate::scan_readonly(&task, &NullProgress, &OperationContext::default())
+        .expect("deep scan succeeds");
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(PathBuf::from(&report.items[0].location), clean_deep);
+    assert_eq!(report.items[0].logical_bytes, Some(12));
+}

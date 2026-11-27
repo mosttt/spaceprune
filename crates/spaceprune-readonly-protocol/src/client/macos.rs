@@ -112,8 +112,9 @@ impl MetadataService {
                 .saturating_duration_since(std::time::Instant::now()),
         );
         check(&context)?;
-        let result = crate::measurement::measure_roots(&decoded.roots, None, None, Some(&context))
-            .map_err(|_| PermissionOutcome::AuthorizationUnavailable)?;
+        let result =
+            crate::measurement::measure_roots(&decoded.roots, None, None, Some(&context), &[])
+                .map_err(|_| PermissionOutcome::AuthorizationUnavailable)?;
         check(&context)?;
         if let Some(failure) = &result.failure
             && failure.kind == IoFailureKind::AccessDenied
