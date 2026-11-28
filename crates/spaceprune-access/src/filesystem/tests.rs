@@ -11,6 +11,20 @@ use std::{
     path::PathBuf,
 };
 
+// Some Unix filesystems (notably APFS) reject arbitrary non-UTF-8 byte names.
+fn supports_byte_names(root: &Path) -> bool {
+    let probe = root.join(std::ffi::OsString::from_vec(vec![b'p', 0xfe]));
+    match fs::File::create_new(&probe) {
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(probe).unwrap();
+            true
+        }
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => false,
+        Err(err) => panic!("Cannot probe fixture filename support: {err}"),
+    }
+}
+
 fn remove(root: &Path, relative: &Path, identity: &FileIdentity) -> Removal {
     remove_selected(
         root,
@@ -206,14 +220,21 @@ fn deadline_restores_the_remaining_subtree_after_partial_deletion() {
 #[test]
 fn native_non_utf8_names_are_not_reparsed_from_display_text() {
     let temp = tempfile::tempdir().unwrap();
-    let names = [
-        PathBuf::from(std::ffi::OsString::from_vec(vec![b'a', 0xfe])),
-        PathBuf::from(std::ffi::OsString::from_vec(vec![b'a', 0xff])),
-    ];
+    let byte_names = supports_byte_names(temp.path());
+    let names = if byte_names {
+        [
+            PathBuf::from(std::ffi::OsString::from_vec(vec![b'a', 0xfe])),
+            PathBuf::from(std::ffi::OsString::from_vec(vec![b'a', 0xff])),
+        ]
+    } else {
+        [PathBuf::from("a猫"), PathBuf::from("a狗")]
+    };
     for name in &names {
         fs::write(temp.path().join(name), b"data").unwrap();
     }
-    assert_eq!(names[0].to_string_lossy(), names[1].to_string_lossy());
+    if byte_names {
+        assert_eq!(names[0].to_string_lossy(), names[1].to_string_lossy());
+    }
     let result = remove(
         temp.path(),
         &names[0],

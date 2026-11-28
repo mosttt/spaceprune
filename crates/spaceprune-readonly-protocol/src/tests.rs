@@ -382,7 +382,15 @@ fn navigation_request_preserves_non_utf8_paths() {
     let root = temporary
         .path()
         .join(OsString::from_vec(b"protected-\xff".to_vec()));
-    fs::create_dir(&root).expect("测试目录");
+    let root = match fs::create_dir(&root) {
+        Ok(()) => root,
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => {
+            let root = temporary.path().join("protected-目录");
+            fs::create_dir(&root).unwrap();
+            root
+        }
+        Err(err) => panic!("Cannot create navigation fixture: {err}"),
+    };
     let root = fs::canonicalize(root).expect("规范路径");
     let request = navigation_request(&root);
     let decoded =

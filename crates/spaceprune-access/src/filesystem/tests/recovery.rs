@@ -36,7 +36,11 @@ fn multiple_restore_conflicts_keep_each_survivors_native_original_path() {
     let temp = tempfile::tempdir().unwrap();
     let selected = temp.path().join("selected");
     let candidate = selected.join("candidate");
-    let nested_name = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
+    let nested_name = if supports_byte_names(temp.path()) {
+        std::ffi::OsString::from_vec(vec![b'n', 0xff])
+    } else {
+        std::ffi::OsString::from("子目录")
+    };
     let nested = candidate.join(&nested_name);
     fs::create_dir_all(&nested).unwrap();
     fs::write(nested.join("keep"), b"original").unwrap();
@@ -98,7 +102,11 @@ fn multiple_restore_conflicts_keep_each_survivors_native_original_path() {
 fn process_exit_preserves_native_sources_for_detached_objects() {
     let temp = tempfile::tempdir().unwrap();
     let selected = temp.path().join("selected");
-    let native_name = std::ffi::OsString::from_vec(vec![b'd', 0xfe]);
+    let native_name = if supports_byte_names(temp.path()) {
+        std::ffi::OsString::from_vec(vec![b'd', 0xfe])
+    } else {
+        std::ffi::OsString::from("目录")
+    };
     let nested = selected.join(&native_name);
     fs::create_dir_all(&nested).unwrap();
     fs::write(nested.join("keep"), b"survives exit").unwrap();

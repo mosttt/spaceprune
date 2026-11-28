@@ -92,6 +92,8 @@ jobs:
             linker: ""
             artifact_path: dist/*.zip
     runs-on: ${{ matrix.os }}
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
     timeout-minutes: 45
 
     steps:
@@ -140,7 +142,7 @@ jobs:
           python3 scripts/macos-ci.py keychain-create "$RUNNER_TEMP/spaceprune-keychain.json"
           printf 'SPACEPRUNE_MACOS_TEAM_ID=%s\n' "$SPACEPRUNE_MACOS_TEAM_ID" >> "$GITHUB_ENV"
           printf 'SPACEPRUNE_MACOS_SIGNING_IDENTITY=%s\n' "$SPACEPRUNE_MACOS_SIGNING_IDENTITY" >> "$GITHUB_ENV"
-          if [[ '${{ matrix.target }}' == x86_64-* ]]; then
+          if [[ "$BUILD_TARGET" == x86_64-* ]]; then
             echo 'MACOSX_DEPLOYMENT_TARGET=10.13' >> "$GITHUB_ENV"
           else
             echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
@@ -189,7 +191,7 @@ jobs:
           package="spaceprune-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$package/docs"
           cp "target/${{ matrix.target }}/release/spaceprune" "dist/$package/spaceprune"
-          if [[ "${{ runner.os }}" == Linux ]]; then
+          if [[ "$RUNNER_OS" == Linux ]]; then
             for helper in spaceprune-readonly-helper spaceprune-cleanup-helper spaceprune-helper-installer; do
               cp "target/${{ matrix.target }}/release/$helper" "dist/$package/"
             done
@@ -201,7 +203,7 @@ jobs:
             licenses/rust/THIRD-PARTY-LICENSES-RUST.txt \
             licenses/rust/THIRD-PARTY-LICENSES-RUST-STDLIB.html \
             "dist/$package/"
-          if [[ "${{ matrix.target }}" == *-musl ]]; then
+          if [[ "$BUILD_TARGET" == *-musl ]]; then
             test -r /usr/share/doc/musl/copyright
             cp -L /usr/share/doc/musl/copyright "dist/$package/THIRD-PARTY-LICENSES-MUSL.txt"
           fi
