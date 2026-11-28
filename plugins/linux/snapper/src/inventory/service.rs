@@ -117,6 +117,10 @@ fn service_error(error: zbus::Error) -> PluginError {
                 os_code: None,
             });
         }
+        zbus::Error::FDO(error) if matches!(*error, zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::AuthFailed(_)) => {
+            result.code = "snapper-permission-required".into();
+            result.io_failure = Some(IoFailure { kind: IoFailureKind::AccessDenied, os_code: None });
+        }
         zbus::Error::InputOutput(error) | zbus::Error::Connection(error, _) => {
             result.io_failure = Some(spaceprune_access::error::classify(&error));
         }

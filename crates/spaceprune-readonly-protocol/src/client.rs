@@ -544,6 +544,11 @@ impl MetadataService {
                     .ok_or(PermissionOutcome::AuthorizationUnavailable)?,
                 operation,
             );
+            if matches!(&result, Err(PermissionOutcome::Denied)) {
+                // A helper may report the user's denial after launch, rather than during acquisition.
+                self.broker
+                    .restore_denials(&capability.subject, operation, &[capability.kind]);
+            }
             if result.is_err() {
                 let retry_after_service_loss = attempt == 0
                     && matches!(result, Err(PermissionOutcome::AuthorizationUnavailable))

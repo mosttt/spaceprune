@@ -231,18 +231,41 @@ fn same_session(original: Session) -> bool {
 }
 
 fn tty_alive(tty: &File, timeout_ms: i32) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd: tty.as_raw_fd(),
-        // Darwin does not report hangup/error events with an empty requested mask.
-        events: libc::POLLHUP | libc::POLLERR,
-        revents: 0,
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let wait = Duration::from_millis(timeout_ms.max(0) as u64);
+    let started = std::time::Instant::now();
+    // SAFETY: kqueue returns a new owned descriptor. The filter observes only readiness;
+    // unlike a read, EV_EOF also preserves pending terminal input.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return false;
+    }
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    let watch = libc::kevent {
+        ident: tty.as_raw_fd() as libc::uintptr_t,
+        filter: libc::EVFILT_READ,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: 0,
+        data: 0,
+        udata: ptr::null_mut(),
     };
-    // SAFETY: Poll only hangup/error events on an owned controlling-TTY descriptor. Never read input.
-    let result = unsafe { libc::poll(&raw mut descriptor, 1, timeout_ms) };
-    if result < 0 {
+    let mut event = watch;
+    let timeout = libc::timespec {
+        tv_sec: wait.as_secs() as _,
+        tv_nsec: wait.subsec_nanos().into(),
+    };
+    // SAFETY: Both event vectors contain one initialized entry; the timeout is bounded.
+    let count = unsafe { libc::kevent(queue.as_raw_fd(), &watch, 1, &mut event, 1, &timeout) };
+    if count < 0 {
         return std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
     }
-    descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
+    if count > 0 && event.flags & (libc::EV_EOF | libc::EV_ERROR) != 0 {
+        return false;
+    }
+    if count > 0 {
+        thread::sleep(wait.saturating_sub(started.elapsed()));
+    }
+    true
 }
 
 fn observe_graphics(

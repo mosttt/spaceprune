@@ -116,7 +116,11 @@ fn unavailable(_: impl std::fmt::Debug) -> PermissionOutcome {
     PermissionOutcome::AuthorizationUnavailable
 }
 fn named_error(error: &zbus::Error, name: &str) -> bool {
-    matches!(error, zbus::Error::MethodError(actual, _, _) if actual.as_str() == name)
+    match error {
+        zbus::Error::MethodError(actual, _, _) => actual.as_str() == name,
+        zbus::Error::FDO(error) => zbus::DBusError::name(error.as_ref()).as_str() == name,
+        _ => false,
+    }
 }
 fn properties(
     connection: &Connection,
