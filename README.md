@@ -1,6 +1,6 @@
 # SpacePrune
 
-[简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [Website](https://spaceprune.com) · [CLI documentation](docs/en/README.md)
 
 SpacePrune is an open-source, recipe-driven cleanup CLI with reusable Rust Core libraries and plugins. Define what may be cleaned in TOML, inspect a read-only scan, then choose and confirm what to remove. Reuse the same recipe as new files appear.
 

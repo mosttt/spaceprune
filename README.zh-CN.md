@@ -1,6 +1,6 @@
 # SpacePrune
 
-[English](README.md)
+[English](README.md) · [官网](https://spaceprune.com/zh/) · [CLI 文档](docs/zh/README.md)
 
 SpacePrune 是以清理方案驱动的开源 CLI，同时提供可复用的 Rust Core 库与插件。用 TOML 定义清理规则，先查看只读扫描结果，再选择并确认要删除的内容。新增文件后，仍可重复使用同一份方案。
 
