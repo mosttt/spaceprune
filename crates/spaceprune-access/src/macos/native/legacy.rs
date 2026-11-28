@@ -25,7 +25,7 @@ unsafe extern "C" {
         wait: Boolean,
         error: *mut CFErrorRef,
     ) -> Boolean;
-    fn SMCopyJobDictionary(domain: CFStringRef, label: CFStringRef) -> CFDictionaryRef;
+    fn SMJobCopyDictionary(domain: CFStringRef, label: CFStringRef) -> CFDictionaryRef;
 }
 
 pub(in crate::macos) struct Service {
@@ -59,11 +59,11 @@ impl Service {
         let label = CFString::new(self.kind.label());
         // SAFETY: Both arguments are retained CFString values; Copy returns an owned dictionary or NULL.
         let job =
-            unsafe { SMCopyJobDictionary(kSMDomainSystemLaunchd, label.as_concrete_TypeRef()) };
+            unsafe { SMJobCopyDictionary(kSMDomainSystemLaunchd, label.as_concrete_TypeRef()) };
         if job.is_null() {
             return Ok(RegistrationState::NotRegistered);
         }
-        // SAFETY: We only release the retained object returned by SMCopyJobDictionary.
+        // SAFETY: We only release the retained object returned by SMJobCopyDictionary.
         unsafe {
             core_foundation::base::CFRelease(job.cast());
         }

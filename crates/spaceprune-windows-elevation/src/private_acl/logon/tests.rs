@@ -20,6 +20,7 @@ fn ipc_binds_original_account_and_login_without_changing_account_scoped_paths() 
 
     let ordinary = root.path().join("settings.json");
     std::fs::write(&ordinary, b"{}").unwrap();
+    super::super::secure_created(&ordinary, PrivatePathKind::File).unwrap();
     super::super::harden(&ordinary, PrivatePathKind::File).unwrap();
     super::super::validate(&ordinary, PrivatePathKind::File).unwrap();
     assert!(identity(&ordinary, PrivatePathKind::File).is_err());

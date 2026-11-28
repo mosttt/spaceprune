@@ -40,6 +40,10 @@ fn hardens_and_validates_plain_paths_and_rejects_reparse_points() {
     std::fs::create_dir(&directory).expect("私有目录");
     let file = directory.join("checkpoint.json");
     std::fs::write(&file, b"{}").expect("私有文件");
+    // Elevated Windows runners can default new objects to the Administrators group.
+    // Create account-owned fixtures; hardening existing paths must never take ownership.
+    secure_created(&directory, PrivatePathKind::Directory).unwrap();
+    secure_created(&file, PrivatePathKind::File).unwrap();
     harden(&directory, PrivatePathKind::Directory).expect("收紧目录");
     harden(&file, PrivatePathKind::File).expect("收紧文件");
     validate(&directory, PrivatePathKind::Directory).expect("验证目录");

@@ -62,9 +62,22 @@ jobs:
         run: cargo install cargo-about --version "${{ env.CARGO_ABOUT_VERSION }}" --locked --features cli
 
       - name: Check Rust license materials
+        id: notices
         run: |
           scripts/rust-licenses.sh check
           scripts/rust-stdlib-licenses.sh check
+
+      - name: Generate notices for reviewing a mismatch
+        if: failure() && steps.notices.outcome == 'failure'
+        run: scripts/rust-licenses.sh generate
+
+      - name: Upload generated notices
+        if: failure() && steps.notices.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: generated-rust-notices
+          path: licenses/rust/THIRD-PARTY-LICENSES-RUST.txt
+          retention-days: 3
 
       - name: Check formatting
         run: cargo fmt --all -- --check

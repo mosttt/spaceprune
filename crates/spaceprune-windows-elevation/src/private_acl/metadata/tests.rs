@@ -58,6 +58,7 @@ fn metadata_preserves_native_login_or_system_process_without_account_fallback() 
 
     let account_path = root.path().join("settings.json");
     std::fs::write(&account_path, b"{}").unwrap();
+    super::super::secure_created(&account_path, PrivatePathKind::File).unwrap();
     super::super::harden(&account_path, PrivatePathKind::File).unwrap();
     super::super::validate(&account_path, PrivatePathKind::File).unwrap();
     assert!(identity(&account_path, PrivatePathKind::File).is_err());
