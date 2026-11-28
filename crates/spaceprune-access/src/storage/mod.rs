@@ -29,6 +29,7 @@ pub fn local_storage_volumes() -> std::io::Result<Vec<StorageVolume>> {
     Ok(volumes)
 }
 
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn capacity(total: u64, free: u64, available: u64) -> (Option<u64>, Option<u64>, Option<u64>) {
     if total == 0 || free > total || available > free {
         return (None, None, None);

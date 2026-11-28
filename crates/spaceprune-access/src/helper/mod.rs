@@ -173,9 +173,21 @@ pub fn probe_protocol(
     operation: &OperationContext,
 ) -> Result<(), PermissionOutcome> {
     let context = operation.child(Duration::from_secs(2));
-    let mut command = Command::new(path);
-    command.arg(argument);
-    let result = capture(command, &context).map_err(operation_error)?;
+    let mut retries = 0;
+    let result = loop {
+        let mut command = Command::new(path);
+        command.arg(argument);
+        match capture(command, &context) {
+            // A newly installed executable may be briefly busy on Unix. Only retry
+            // this read-only protocol probe, within its existing deadline.
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && retries < 3 => {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                context.check().map_err(operation_error)?;
+            }
+            result => break result.map_err(operation_error)?,
+        }
+    };
     if result.status.success() {
         Ok(())
     } else {

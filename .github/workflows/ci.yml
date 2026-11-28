@@ -92,6 +92,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run tests
+        env:
+          RUST_TEST_THREADS: 2
         run: cargo test --workspace --all-targets --locked --no-fail-fast
 
       - name: Check portable macOS package and signing lifecycle
@@ -186,4 +188,6 @@ jobs:
           echo "TMPDIR=$(cd "$RUNNER_TEMP/spaceprune-tests" && pwd -P)" >> "$GITHUB_ENV"
 
       - name: Run platform tests
+        env:
+          RUST_TEST_THREADS: 2
         run: cargo test --workspace --all-targets --locked --no-fail-fast
