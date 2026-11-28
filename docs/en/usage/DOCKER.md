@@ -38,6 +38,8 @@ Build cache shares the interface probe and groups read-only checks for up to 32 
 
 The identity check reads only the Engine ID from a bounded local Engine API response. A fresh check still runs on both sides of each deletion. When checking a dependency chain, a full post-delete inventory also supplies the next round, so parents are reconsidered without a second identical listing.
 
+When removing a selected image or stopped container, SpacePrune lists eligible IDs but only inspects the confirmed ID. It still checks for references from running and stopped containers before deleting an image and verifies absence after removal.
+
 ## Size and age conditions
 
 Docker reports are read through native structured CLI interfaces. Rounded sizes such as `1.5GB` are retained as content estimates, not promises of freed host/VM space. `recommend.older-than` and `recommend.min-size` use the same condition format as filesystem tasks; both must match when both are present. Build cache uses absolute last-use timestamps from Engine disk usage, falling back to creation only for never-used records. Images use creation time; containers use their last stop, or creation if never run. Missing required timestamps/sizes do not match. Tagged images and stopped containers remain manual selections. Relative age descriptions are never treated as exact timestamps. Cancellation and timeout are separate from missing Docker or Engine access errors.

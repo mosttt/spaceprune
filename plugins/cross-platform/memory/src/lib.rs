@@ -114,10 +114,7 @@ pub fn release(selected: &[ProcessIdentity]) -> io::Result<Vec<MemoryRelease>> {
         ));
     }
     #[cfg(windows)]
-    return Ok(selected
-        .iter()
-        .map(|identity| native::release_one(identity))
-        .collect());
+    return Ok(selected.iter().map(native::release_one).collect());
     #[cfg(target_os = "linux")]
     return linux::release_for_user(selected, linux::current_user(), &|| Ok(()));
     #[cfg(not(any(windows, target_os = "linux")))]

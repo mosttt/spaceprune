@@ -9,7 +9,6 @@ use std::{
 #[test]
 fn permission_classification_uses_the_error_name_and_preserves_other_failures() {
     let request = zbus::Message::method_call(OBJECT, "GetConfig")
-        .unwrap()
         .build(&("home",))
         .unwrap();
     for (name, detail, denied) in [
@@ -24,7 +23,6 @@ fn permission_classification_uses_the_error_name_and_preserves_other_failures() 
         ),
     ] {
         let reply = zbus::Message::error(&request.header(), name)
-            .unwrap()
             .build(&detail)
             .unwrap();
         let failure = service_error(reply.into());
@@ -140,10 +138,8 @@ fn private_bus_reports_native_domain_denials_without_translated_messages() {
     ] {
         let service = block_on(
             Builder::address(address)
-                .unwrap()
-                .internal_executor(false)
+
                 .name(SERVICE)
-                .unwrap()
                 .build(),
         )
         .unwrap();
@@ -151,8 +147,6 @@ fn private_bus_reports_native_domain_denials_without_translated_messages() {
             let server = scope.spawn(move || {
                 block_on(async {
                     let mut messages = zbus::MessageStream::from(&service);
-                    race(
-                        async {
                             while let Some(message) = messages.next().await {
                                 let message = message.unwrap();
                                 if message.message_type() != zbus::message::Type::MethodCall {
@@ -185,14 +179,6 @@ fn private_bus_reports_native_domain_denials_without_translated_messages() {
                                 }
                                 break;
                             }
-                        },
-                        async {
-                            loop {
-                                service.executor().tick().await;
-                            }
-                        },
-                    )
-                    .await;
                     service.close().await.unwrap();
                 })
             });

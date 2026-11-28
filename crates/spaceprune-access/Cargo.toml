@@ -27,7 +27,7 @@ socket2 = "0.6.5"
 windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_RestartManager", "Win32_System_IO", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_System_Performance", "Win32_Graphics_Gdi", "Win32_System_RemoteDesktop", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Security_Authentication_Identity", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "5.19.0"
+zbus = {version="6.5.0",features=["default-rt"]}
 async-io = "2.6.0"
 futures-lite = "2.6.1"
 
@@ -57,7 +57,7 @@ unsafe_code = "deny"
 broken_intra_doc_links = "deny"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "5.19.0", features = ["p2p", "bus-impl"] }
+zbus = { version = "6.5.0", features = ["p2p", "bus-impl"] }
 
 [[test]]
 name = "go_cache_worker"

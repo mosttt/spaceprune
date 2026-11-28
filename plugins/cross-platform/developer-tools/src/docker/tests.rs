@@ -802,3 +802,54 @@ fn failed_durable_receipt_stops_the_next_delete_in_the_same_read_batch() {
     assert_eq!(result.outcomes[1].status, ItemExecutionStatus::NotAttempted);
     assert_eq!(engine.objects.borrow().len(), 1);
 }
+
+#[test]
+fn confirming_one_image_never_inspects_or_checks_container_references_for_other_images() {
+    struct Images {
+        picked: String,
+        other: String,
+        inspected: Cell<usize>,
+    }
+    impl Runner for Images {
+        fn run(
+            &self,
+            _: Option<&str>,
+            args: &[&str],
+            _: &OperationContext,
+        ) -> PluginResult<String> {
+            if args.starts_with(&["image", "ls"]) {
+                return Ok(format!("{}\n{}", self.other, self.picked));
+            }
+            if args.starts_with(&["container", "ls"]) {
+                assert_eq!(
+                    args.last(),
+                    Some(&format!("ancestor={}", self.picked).as_str())
+                );
+                return Ok(String::new());
+            }
+            assert!(args.starts_with(&["image", "inspect"]));
+            assert_eq!(args.last(), Some(&self.picked.as_str()));
+            self.inspected.set(self.inspected.get() + 1);
+            Ok(json!({"ID":self.picked,"Size":1024,"Tags":["fixture:tag"]}).to_string())
+        }
+    }
+    let images = Images {
+        picked: format!("sha256:{}", "b".repeat(64)),
+        other: format!("sha256:{}", "a".repeat(64)),
+        inspected: Cell::new(0),
+    };
+    let binding = Binding {
+        endpoint: "unix:///fixture/docker.sock".into(),
+        engine: "test".into(),
+    };
+    let selected = inventory::list_selected(
+        DockerKind::UnusedImages,
+        &binding,
+        &images,
+        &OperationContext::default(),
+        &images.picked,
+    )
+    .unwrap();
+    assert_eq!(images.inspected.get(), 1);
+    assert_eq!(selected[0].id, images.picked);
+}

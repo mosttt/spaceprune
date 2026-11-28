@@ -51,41 +51,36 @@ pub const LEGACY_GO_HANDLER: &str = "builtin.system-linux/go-modcache";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(target_os = "linux")]
 enum Kind {
-    GoModCache,
-    GoBuildCache,
-    CargoRegistryCache,
-    NpmCache,
+    GoMod,
+    GoBuild,
+    CargoRegistry,
+    Npm,
 }
 #[cfg(target_os = "linux")]
 impl Kind {
-    const ALL: [Self; 4] = [
-        Self::GoModCache,
-        Self::GoBuildCache,
-        Self::CargoRegistryCache,
-        Self::NpmCache,
-    ];
+    const ALL: [Self; 4] = [Self::GoMod, Self::GoBuild, Self::CargoRegistry, Self::Npm];
     const fn id(self) -> &'static str {
         match self {
-            Self::GoModCache => "go-modcache",
-            Self::GoBuildCache => "go-buildcache",
-            Self::CargoRegistryCache => "cargo-registry-cache",
-            Self::NpmCache => "npm-cache",
+            Self::GoMod => "go-modcache",
+            Self::GoBuild => "go-buildcache",
+            Self::CargoRegistry => "cargo-registry-cache",
+            Self::Npm => "npm-cache",
         }
     }
     fn name(self) -> &'static str {
         messages::text(match self {
-            Self::GoModCache => "linux.go_cache",
-            Self::GoBuildCache => "developer.go_build_cache",
-            Self::CargoRegistryCache => "developer.cargo_registry_cache",
-            Self::NpmCache => "developer.npm_cache",
+            Self::GoMod => "linux.go_cache",
+            Self::GoBuild => "developer.go_build_cache",
+            Self::CargoRegistry => "developer.cargo_registry_cache",
+            Self::Npm => "developer.npm_cache",
         })
     }
     fn consequence(self) -> &'static str {
         messages::text(match self {
-            Self::GoModCache => "developer.go_mod_consequence",
-            Self::GoBuildCache => "developer.go_build_consequence",
-            Self::CargoRegistryCache => "developer.cargo_consequence",
-            Self::NpmCache => "developer.npm_consequence",
+            Self::GoMod => "developer.go_mod_consequence",
+            Self::GoBuild => "developer.go_build_consequence",
+            Self::CargoRegistry => "developer.cargo_consequence",
+            Self::Npm => "developer.npm_consequence",
         })
     }
 }
@@ -93,7 +88,7 @@ impl Kind {
 #[cfg(target_os = "linux")]
 fn kind(handler: &str) -> PluginResult<Kind> {
     if handler == LEGACY_GO_HANDLER {
-        return Ok(Kind::GoModCache);
+        return Ok(Kind::GoMod);
     }
     Kind::ALL
         .into_iter()
@@ -128,7 +123,7 @@ pub fn register(registry: &mut PluginRegistry) -> Result<(), EngineError> {
 #[cfg(target_os = "linux")]
 pub fn register_legacy_go(registry: &mut PluginRegistry) -> Result<(), EngineError> {
     registry.register(Arc::new(DeveloperHandler {
-        kind: Kind::GoModCache,
+        kind: Kind::GoMod,
         legacy: true,
     }))
 }

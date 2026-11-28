@@ -64,8 +64,7 @@ pub(super) fn validate_selected_groups(groups: &[SnapshotGroup], ids: &[u64]) ->
 }
 
 pub(super) fn snapshot_timestamp(date: &str) -> Option<u64> {
-    humantime::parse_rfc3339_weak(&format!("{date}Z"))
-        .ok()
+    format!("{date}Z").replace(' ', "T").parse::<jiff::Timestamp>().ok().map(std::time::SystemTime::from)
         .and_then(core_fs::unix_timestamp)
 }
 

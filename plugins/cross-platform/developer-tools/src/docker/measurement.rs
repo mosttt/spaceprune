@@ -55,8 +55,10 @@ pub(super) fn timestamp(value: Option<&Value>) -> Option<u64> {
     } else {
         value.to_owned()
     };
-    humantime::parse_rfc3339(&normalized)
+    normalized
+        .parse::<jiff::Timestamp>()
         .ok()
+        .map(std::time::SystemTime::from)
         .and_then(spaceprune_engine::fs::unix_timestamp)
 }
 

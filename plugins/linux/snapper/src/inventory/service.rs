@@ -28,18 +28,12 @@ fn inspect_at(address: &str, config: Option<&str>, context: &OperationContext) -
             // Fixed system bus, never the caller's DBUS_SYSTEM_BUS_ADDRESS. Drive the connection
             // in this operation so a cancellation does not leave a detached probe thread.
             let connection = Builder::address(address)
-                .map_err(service_error)?
-                .internal_executor(false)
-                .max_queued(1)
+
+                .max_queued(std::num::NonZeroUsize::MIN)
                 .build()
                 .await
                 .map_err(service_error)?;
-            let result = race(query(&connection, config, &context), async {
-                loop {
-                    connection.executor().tick().await;
-                }
-            })
-            .await;
+            let result = query(&connection, config, &context).await;
             let _ = connection.close().await;
             result
         },

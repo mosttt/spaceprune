@@ -42,6 +42,7 @@ fn image_unique_size(row: &Value) -> Option<u64> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn list(
     kind: DockerKind,
     binding: &Binding,
@@ -57,6 +58,27 @@ pub(super) fn list_measured(
     runner: &dyn Runner,
     context: &OperationContext,
     include_timestamps: bool,
+) -> PluginResult<Vec<Object>> {
+    list_filtered(kind, binding, runner, context, include_timestamps, None)
+}
+
+/// During execution, enumerate eligible IDs but only inspect the single confirmed image.
+pub(super) fn list_selected(
+    kind: DockerKind,
+    binding: &Binding,
+    runner: &dyn Runner,
+    context: &OperationContext,
+    id: &str,
+) -> PluginResult<Vec<Object>> {
+    list_filtered(kind, binding, runner, context, false, Some(id))
+}
+fn list_filtered(
+    kind: DockerKind,
+    binding: &Binding,
+    runner: &dyn Runner,
+    context: &OperationContext,
+    include_timestamps: bool,
+    selected: Option<&str>,
 ) -> PluginResult<Vec<Object>> {
     let run = |args: &[&str]| runner.run(Some(&binding.endpoint), args, context);
     let mut objects = Vec::new();
@@ -169,6 +191,9 @@ pub(super) fn list_measured(
                 if !valid_id(kind, id) {
                     return Err(invalid());
                 }
+                if selected.is_some_and(|wanted| wanted != id) {
+                    continue;
+                }
                 // Include stopped-container references too; running-state checks alone are insufficient.
                 if !run(&[
                     "container",
@@ -240,6 +265,9 @@ pub(super) fn list_measured(
             {
                 if !valid_id(kind, id) {
                     return Err(invalid());
+                }
+                if selected.is_some_and(|wanted| wanted != id) {
+                    continue;
                 }
                 let details = run(&[
                     "container",

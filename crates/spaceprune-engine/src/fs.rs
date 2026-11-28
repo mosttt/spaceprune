@@ -31,12 +31,16 @@ pub struct BestEffortMeasurement {
 
 /// 解析人类可读的持续时间，例如 `7d` 或 `12h`。
 pub fn parse_duration(value: &str) -> PluginResult<Duration> {
-    humantime::parse_duration(value).map_err(|error| {
-        PluginError::new(
-            "invalid-duration",
-            format!("Could not parse duration `{value}`: {error}"),
-        )
-    })
+    jiff::fmt::friendly::SpanParser::new()
+        .parse_span(value)
+        .and_then(|span| span.to_duration(jiff::SpanRelativeTo::days_are_24_hours()))
+        .and_then(Duration::try_from)
+        .map_err(|error| {
+            PluginError::new(
+                "invalid-duration",
+                format!("Could not parse duration `{value}`: {error}"),
+            )
+        })
 }
 
 /// 解析二进制容量，例如 `512MiB`、`2G` 或 `0B`。

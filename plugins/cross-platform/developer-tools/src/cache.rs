@@ -119,7 +119,7 @@ pub(super) fn execute(
             total: None,
             message: messages::text("developer.cache_check_identity").into(),
         });
-        let cleaned = if kind == Kind::GoModCache {
+        let cleaned = if kind == Kind::GoMod {
             spaceprune_access::go_cache::remove(&binding, context)
         } else {
             let path = root(&binding).map_err(|e| ActionFailure::BeforeStart(e.to_string()))?;
@@ -182,7 +182,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(root.join("keep"), b"replacement").unwrap();
         let result = execute(
-            Kind::GoModCache,
+            Kind::GoMod,
             action,
             &task(),
             &NullProgress,
@@ -216,7 +216,7 @@ mod tests {
         fs::remove_dir(&root).unwrap();
         assert_eq!(
             execute(
-                Kind::GoModCache,
+                Kind::GoMod,
                 action,
                 &task(),
                 &NullProgress,
@@ -230,7 +230,7 @@ mod tests {
         fs::create_dir(root.join(".spaceprune-execute-interrupted")).unwrap();
         fs::write(root.join(".spaceprune-execute-interrupted/keep"), b"keep").unwrap();
         let result = execute(
-            Kind::GoModCache,
+            Kind::GoMod,
             action,
             &task(),
             &NullProgress,
@@ -277,7 +277,7 @@ mod tests {
         fs::write(root.join("late-module"), b"runtime content").unwrap();
         let handler = DeveloperHandler {
             legacy: true,
-            kind: Kind::GoModCache,
+            kind: Kind::GoMod,
         };
         let cleaned = handler
             .clean_with_access(

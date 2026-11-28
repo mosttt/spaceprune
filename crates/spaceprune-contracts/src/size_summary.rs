@@ -169,7 +169,6 @@ mod tests {
                 snapshot_group_count: 5,
                 snapshot_already_absent_group_count: 0,
                 snapshot_space_changes: Vec::new(),
-                ..Default::default()
             }
         );
         report.groups[2]

@@ -43,12 +43,12 @@ pub fn probe_tasks(context: &OperationContext) -> io::Result<Vec<CapabilityProbe
 #[cfg(target_os = "linux")]
 pub fn discover_legacy_go_task(context: &OperationContext) -> io::Result<Option<TaskRequest>> {
     context.check()?;
-    let observed = action(Kind::GoModCache, context);
+    let observed = action(Kind::GoMod, context);
     context.check()?;
     Ok((!observed.paths.is_empty()).then(|| TaskRequest {
         module_id: "system-linux".into(),
         task_id: "go-modcache".into(),
-        name: Kind::GoModCache.name().into(),
+        name: Kind::GoMod.name().into(),
         handler_id: LEGACY_GO_HANDLER.into(),
         options: json!({}),
         recommend: json!({"enabled":false}),
@@ -59,9 +59,9 @@ pub fn discover_legacy_go_task(context: &OperationContext) -> io::Result<Option<
 #[cfg(target_os = "linux")]
 pub(super) fn action(kind: Kind, context: &OperationContext) -> Action {
     let program = match kind {
-        Kind::GoModCache | Kind::GoBuildCache => "go",
-        Kind::CargoRegistryCache => "cargo",
-        Kind::NpmCache => "npm",
+        Kind::GoMod | Kind::GoBuild => "go",
+        Kind::CargoRegistry => "cargo",
+        Kind::Npm => "npm",
     };
     if !command_exists(program) {
         let mut action = cache::scan_action(false, None);
@@ -73,10 +73,10 @@ pub(super) fn action(kind: Kind, context: &OperationContext) -> Action {
         return action;
     }
     let path = match kind {
-        Kind::GoModCache => go_path("GOMODCACHE", context),
-        Kind::GoBuildCache => go_path("GOCACHE", context),
-        Kind::CargoRegistryCache => cargo_cache(),
-        Kind::NpmCache => npm_cache(context),
+        Kind::GoMod => go_path("GOMODCACHE", context),
+        Kind::GoBuild => go_path("GOCACHE", context),
+        Kind::CargoRegistry => cargo_cache(),
+        Kind::Npm => npm_cache(context),
     };
     let mut action = cache::scan_action(path.is_some(), path);
     action.id = kind.id().into();

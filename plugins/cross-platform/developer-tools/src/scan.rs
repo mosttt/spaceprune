@@ -85,9 +85,8 @@ pub fn validate(request: &SystemCacheScanRequest) -> PluginResult<Vec<PathBuf>> 
     // An observed parent alias may resolve outside the conventional spelling; its bound
     // canonical identity remains the authority. Unbound recovery retains the discovered suffix.
     if source.binding.is_none()
-        && ((kind == Kind::NpmCache
-            && roots[0].file_name() != Some(std::ffi::OsStr::new("_cacache")))
-            || (kind == Kind::CargoRegistryCache && !roots[0].ends_with("registry/cache")))
+        && ((kind == Kind::Npm && roots[0].file_name() != Some(std::ffi::OsStr::new("_cacache")))
+            || (kind == Kind::CargoRegistry && !roots[0].ends_with("registry/cache")))
     {
         return Err(invalid_source());
     }
@@ -406,9 +405,9 @@ mod developer_tests {
     #[test]
     fn missing_cache_is_empty_and_unselectable_then_remeasured_if_created() {
         for (kind, suffix) in [
-            (Kind::NpmCache, "npm/_cacache"),
-            (Kind::CargoRegistryCache, "cargo/registry/cache"),
-            (Kind::GoBuildCache, "go/build"),
+            (Kind::Npm, "npm/_cacache"),
+            (Kind::CargoRegistry, "cargo/registry/cache"),
+            (Kind::GoBuild, "go/build"),
         ] {
             let fixture = tempfile::tempdir().unwrap();
             let root = fixture.path().join(suffix);
@@ -450,9 +449,9 @@ mod developer_tests {
     #[test]
     fn npm_and_cargo_cleanup_preserve_siblings_and_count_actual_removed_bytes() {
         for (kind, suffix) in [
-            (Kind::NpmCache, "npm/_cacache"),
-            (Kind::CargoRegistryCache, "cargo/registry/cache"),
-            (Kind::GoBuildCache, "go/build"),
+            (Kind::Npm, "npm/_cacache"),
+            (Kind::CargoRegistry, "cargo/registry/cache"),
+            (Kind::GoBuild, "go/build"),
         ] {
             let fixture = tempfile::tempdir().unwrap();
             let root = fixture.path().join(suffix);
@@ -575,7 +574,7 @@ mod developer_tests {
             let context = OperationContext::default();
             context.cancel();
             let handler = DeveloperHandler {
-                kind: Kind::GoModCache,
+                kind: Kind::GoMod,
                 legacy: handler_id == LEGACY_GO_HANDLER,
             };
             let result = handler

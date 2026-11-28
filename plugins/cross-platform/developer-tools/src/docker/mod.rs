@@ -314,6 +314,7 @@ impl DockerHandler {
             unknown_reclaimed_items: Some(0),
             ..Default::default()
         };
+        let mut checked_interface = None;
         for (index, item) in items.iter().enumerate() {
             progress.emit(ProgressEvent {
                 phase: ProgressPhase::Clean,
@@ -351,8 +352,17 @@ impl DockerHandler {
                             messages::text("docker.engine_changed"),
                         ));
                     }
-                    cli::interface(self.0, &selected.binding, runner, context)?;
-                    let current = inventory::list(self.0, &selected.binding, runner, context)?;
+                    if checked_interface.as_ref() != Some(&selected.binding) {
+                        cli::interface(self.0, &selected.binding, runner, context)?;
+                        checked_interface = Some(selected.binding.clone());
+                    }
+                    let current = inventory::list_selected(
+                        self.0,
+                        &selected.binding,
+                        runner,
+                        context,
+                        &selected.id,
+                    )?;
                     processed_bytes = current
                         .iter()
                         .find(|object| object.id == selected.id)

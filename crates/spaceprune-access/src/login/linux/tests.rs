@@ -1,6 +1,6 @@
 use super::*;
 use std::{os::unix::net::UnixStream, sync::atomic::AtomicUsize};
-use zbus::zvariant::{ObjectPath, Value};
+use zbus::{ObjectPath, Variant};
 
 const SESSION_PATH: &str = "/org/freedesktop/login1/session/fixture";
 const USER_PATH: &str = "/org/freedesktop/login1/user/fixture";
@@ -124,30 +124,28 @@ impl Fixture {
         let state = Arc::new(State::default());
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
-            Builder::async_io_unix_stream(server)
-                .p2p()
-                .server(zbus::Guid::generate())
-                .unwrap()
-                .serve_at("/org/freedesktop/DBus", Bus(shared.clone()))
-                .unwrap()
-                .serve_at(MANAGER_PATH, Manager(shared.clone()))
-                .unwrap()
-                .serve_at(SESSION_PATH, SessionProperties(shared))
-                .unwrap()
-                .serve_at(USER_PATH, UserProperties)
-                .unwrap()
-                .build()
-                .unwrap()
-        });
-        let client = Builder::async_io_unix_stream(client)
-            .p2p()
-            .unique_name(":1.2")
+            block_on(
+                Builder::unix_stream(server)
+                    .p2p()
+                    .server(zbus::Guid::generate())
+                    .serve_at("/org/freedesktop/DBus", Bus(shared.clone()))
+                    .serve_at(MANAGER_PATH, Manager(shared.clone()))
+                    .serve_at(SESSION_PATH, SessionProperties(shared))
+                    .serve_at(USER_PATH, UserProperties)
+                    .build(),
+            )
             .unwrap()
-            .method_timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
+        });
+        let client = block_on(
+            Builder::unix_stream(client)
+                .p2p()
+                .unique_name(":1.2")
+                .method_timeout(Duration::from_secs(1))
+                .build(),
+        )
+        .unwrap();
         let server = thread.join().unwrap();
-        server.inner().set_unique_name(":1.1").unwrap();
+        server.set_unique_name(":1.1").unwrap();
         Self {
             server,
             client,
@@ -184,30 +182,28 @@ impl Fixture {
     }
     fn active(&self, active: bool) {
         self.state.inactive.store(!active, Ordering::Release);
-        self.server
-            .emit_signal(
-                None::<&str>,
-                SESSION_PATH,
-                PROPERTIES,
-                "PropertiesChanged",
-                &(
-                    SESSION,
-                    HashMap::from([("Active", Value::from(active))]),
-                    Vec::<String>::new(),
-                ),
-            )
-            .unwrap();
+        block_on(self.server.emit_signal(
+            None::<&str>,
+            SESSION_PATH,
+            PROPERTIES,
+            "PropertiesChanged",
+            &(
+                SESSION,
+                HashMap::from([("Active", Variant::from(active))]),
+                Vec::<String>::new(),
+            ),
+        ))
+        .unwrap();
     }
     fn removed(&self) {
-        self.server
-            .emit_signal(
-                None::<&str>,
-                MANAGER_PATH,
-                MANAGER,
-                "SessionRemoved",
-                &("fixture", ObjectPath::try_from(SESSION_PATH).unwrap()),
-            )
-            .unwrap();
+        block_on(self.server.emit_signal(
+            None::<&str>,
+            MANAGER_PATH,
+            MANAGER,
+            "SessionRemoved",
+            &("fixture", ObjectPath::try_from(SESSION_PATH).unwrap()),
+        ))
+        .unwrap();
     }
 }
 fn wait_revoked(revocation: &LoginRevocation) {
@@ -314,21 +310,19 @@ fn remote_login_is_bound_to_its_lifetime_without_a_graphical_active_requirement(
 fn lost_logind_owner_revokes_and_dropping_a_live_monitor_does_not_invalidate() {
     let fixture = Fixture::new();
     let (binding, revocation, _) = fixture.bind(Interaction::Foreground);
-    fixture
-        .server
-        .send(
+    block_on(
+        fixture.server.send(
             &Message::signal(
                 "/org/freedesktop/DBus",
                 "org.freedesktop.DBus",
                 "NameOwnerChanged",
             )
-            .unwrap()
             .sender("org.freedesktop.DBus")
-            .unwrap()
             .build(&(LOGIN, ":1.1", ""))
             .unwrap(),
-        )
-        .unwrap();
+        ),
+    )
+    .unwrap();
     wait_revoked(&revocation);
     drop(binding.unwrap());
     let fixture = Fixture::new();
@@ -358,7 +352,7 @@ fn background_login_ignores_foreground_switch_but_not_logout() {
 fn losing_the_monitor_connection_revokes_the_binding() {
     let fixture = Fixture::new();
     let (binding, revocation, _) = fixture.bind(Interaction::Foreground);
-    fixture.server.close().unwrap();
+    block_on(fixture.server.close()).unwrap();
     wait_revoked(&revocation);
     drop(binding.unwrap());
 }

@@ -78,7 +78,7 @@ impl MeasurementPolicy {
                     &[("days", (age.as_secs() / 86400).to_string())],
                 )
             } else {
-                humantime::format_duration(age).to_string()
+                jiff::fmt::friendly::SpanPrinter::new().unsigned_duration_to_string(&age)
             };
             conditions.push(messages::message(basis.key(), &[("age", duration)]));
         }

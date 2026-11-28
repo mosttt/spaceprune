@@ -17,9 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{
-    MatchRule, Message,
-    blocking::{Connection, MessageIterator, connection::Builder},
-    zvariant::{OwnedObjectPath, OwnedValue},
+    Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant,
+    connection::Builder,
 };
 
 const BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
@@ -30,7 +29,7 @@ const SESSION: &str = "org.freedesktop.login1.Session";
 const USER: &str = "org.freedesktop.login1.User";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 
 struct Session {
     id: String,
@@ -52,7 +51,7 @@ struct Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        let _ = self.connection.clone().close();
+        let _ = block_on(self.connection.clone().close());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -75,11 +74,12 @@ pub(super) fn bind(
     if timeout.is_zero() {
         return Err(PermissionOutcome::TimedOut);
     }
-    let connection = Builder::address(address.as_str())
-        .map_err(unavailable)?
-        .method_timeout(timeout)
-        .build()
-        .map_err(unavailable)?;
+    let connection = block_on(
+        Builder::address(address.as_str())
+            .method_timeout(timeout)
+            .build(),
+    )
+    .map_err(unavailable)?;
     bind_connection(connection, uid, pid, operation.interaction, revocation)
 }
 
@@ -124,14 +124,13 @@ fn properties(
     path: &str,
     interface: &str,
 ) -> Result<Properties, PermissionOutcome> {
-    connection
-        .call_method(Some(owner), path, Some(PROPERTIES), "GetAll", &(interface,))
+    block_on(connection.call_method(Some(owner), path, Some(PROPERTIES), "GetAll", &(interface,)))
         .map_err(unavailable)?
         .body()
         .deserialize()
         .map_err(unavailable)
 }
-fn take<T: TryFrom<OwnedValue>>(
+fn take<T: TryFrom<OwnedVariant>>(
     values: &mut Properties,
     name: &str,
 ) -> Result<T, PermissionOutcome> {
@@ -149,26 +148,26 @@ fn discover(
     pid: u32,
     interaction: Interaction,
 ) -> Result<Option<Session>, PermissionOutcome> {
-    let direct = connection.call_method(
+    let direct = block_on(connection.call_method(
         Some(owner),
         MANAGER_PATH,
         Some(MANAGER),
         "GetSessionByPID",
         &(pid,),
-    );
+    ));
     let (path, display_user): (OwnedObjectPath, _) = match direct {
         Ok(reply) => (reply.body().deserialize().map_err(unavailable)?, None),
         Err(error) if named_error(&error, "org.freedesktop.login1.NoSessionForPID") => {
             if interaction == Interaction::NonInteractive {
                 return Ok(None);
             }
-            let user = match connection.call_method(
+            let user = match block_on(connection.call_method(
                 Some(owner),
                 MANAGER_PATH,
                 Some(MANAGER),
                 "GetUser",
                 &(uid,),
-            ) {
+            )) {
                 Ok(reply) => reply
                     .body()
                     .deserialize::<OwnedObjectPath>()
@@ -243,13 +242,13 @@ fn bind_connection(
     interaction: Interaction,
     revocation: LoginRevocation,
 ) -> Result<NativeBinding, PermissionOutcome> {
-    let owner: String = match connection.call_method(
+    let owner: String = match block_on(connection.call_method(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
         Some("org.freedesktop.DBus"),
         "GetNameOwner",
         &(LOGIN,),
-    ) {
+    )) {
         Ok(reply) => reply.body().deserialize().map_err(unavailable)?,
         Err(error) if named_error(&error, "org.freedesktop.DBus.Error.NameHasNoOwner") => {
             return Ok(process_binding(uid, pid));
@@ -257,36 +256,30 @@ fn bind_connection(
         Err(error) => return Err(unavailable(error)),
     };
     // Subscribe before reading the initial snapshot so a quick switch away and back remains visible.
-    let signals = MessageIterator::for_match_rule(
+    let signals = block_on(MessageStream::for_match_rule(
         MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(owner.as_str())
-            .map_err(unavailable)?
             .path_namespace(MANAGER_PATH)
-            .map_err(unavailable)?
-            .build(),
+            .build()
+            .map_err(unavailable)?,
         &connection,
-        Some(256),
-    )
-    .map_err(unavailable)?
-    .into_inner();
-    let owners = MessageIterator::for_match_rule(
+        std::num::NonZeroUsize::new(256),
+    ))
+    .map_err(unavailable)?;
+    let owners = block_on(MessageStream::for_match_rule(
         MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender("org.freedesktop.DBus")
-            .map_err(unavailable)?
             .interface("org.freedesktop.DBus")
-            .map_err(unavailable)?
             .member("NameOwnerChanged")
-            .map_err(unavailable)?
             .add_arg(LOGIN)
-            .map_err(unavailable)?
-            .build(),
+            .build()
+            .map_err(unavailable)?,
         &connection,
-        Some(8),
-    )
-    .map_err(unavailable)?
-    .into_inner();
+        std::num::NonZeroUsize::new(8),
+    ))
+    .map_err(unavailable)?;
     let Some(session) = discover(&connection, &owner, uid, pid, interaction)? else {
         return Ok(process_binding(uid, pid));
     };

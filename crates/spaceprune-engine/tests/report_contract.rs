@@ -13,7 +13,14 @@ fn existing_cli_observations_roundtrip_without_runtime_state_or_wire_drift() {
         serde_json::from_value(original["execution"].clone()).unwrap();
     let summary: CleanupSizeSummary =
         serde_json::from_value(original["cleanup_size_summary"].clone()).unwrap();
-    assert_eq!(serde_json::to_value(&scan).unwrap(), original["scan"]);
+    // The captured report predates the explicit size domain on scanned tasks.
+    let mut expected_scan = original["scan"].clone();
+    for module in expected_scan["modules"].as_array_mut().unwrap() {
+        for task in module["tasks"].as_array_mut().unwrap() {
+            task["size_accounting"] = "processed_bytes".into();
+        }
+    }
+    assert_eq!(serde_json::to_value(&scan).unwrap(), expected_scan);
     assert_eq!(serde_json::to_value(&plan).unwrap(), original["plan"]);
     assert_eq!(
         serde_json::to_value(&execution).unwrap(),
@@ -35,6 +42,6 @@ fn existing_cli_observations_roundtrip_without_runtime_state_or_wire_drift() {
     assert_eq!(summary.reclaimed_bytes, 0);
     let host_scan: spaceprune_engine::ScanReport =
         serde_json::from_value(original["scan"].clone()).unwrap();
-    assert_eq!(serde_json::to_value(&host_scan).unwrap(), original["scan"]);
+    assert_eq!(serde_json::to_value(&host_scan).unwrap(), expected_scan);
     assert_eq!(host_scan.into_report(), scan);
 }
