@@ -88,27 +88,19 @@ mod native {
 
     #[cfg(target_os = "macos")]
     pub(super) fn macos_identity() -> std::io::Result<String> {
-        let mut bytes = [0_u8; 128];
-        let mut length = bytes.len();
-        // SAFETY: This is a fixed read-only sysctl with a bounded writable buffer and no new value.
-        let result = unsafe {
-            libc::sysctlbyname(
-                c"kern.hostuuid".as_ptr(),
-                bytes.as_mut_ptr().cast(),
-                &mut length,
-                std::ptr::null_mut(),
-                0,
-            )
+        let mut bytes = [0_u8; 16];
+        let timeout = libc::timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
         };
-        if result != 0 {
+        // SAFETY: gethostuuid writes one uuid_t (16 bytes) and borrows the finite timeout.
+        if unsafe { libc::gethostuuid(bytes.as_mut_ptr(), &timeout) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let value = std::str::from_utf8(&bytes[..length.min(bytes.len())])
-            .map_err(std::io::Error::other)?
-            .trim_end_matches('\0');
-        if value.is_empty() {
+        let uuid = uuid::Uuid::from_bytes(bytes);
+        if uuid.is_nil() {
             return Err(std::io::Error::other("Missing host UUID"));
         }
-        Ok(format!("macos:{}", value.to_ascii_lowercase()))
+        Ok(format!("macos:{uuid}"))
     }
 }

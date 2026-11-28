@@ -62,7 +62,7 @@ mod tests {
         symlink(&root, &alias).unwrap();
         let result = clean(
             &super::super::tests::task(&alias, "sudo"),
-            &[item(&alias.join("file"))],
+            &[item(&path)],
             &OperationContext::default(),
         );
         assert_eq!(result.succeeded, 0);

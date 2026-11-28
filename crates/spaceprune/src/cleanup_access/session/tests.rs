@@ -684,7 +684,7 @@ fn missing_go_bundle_is_scoped_and_preserves_the_existing_basic_session() {
             .unwrap_err();
         assert_eq!(failure.code, "cleanup-capability-unavailable");
         assert!(failure.message.contains("bundle") || failure.message.contains("bundled"));
-        assert!(failure.message.contains("scripts/run-cli.sh"));
+        assert!(failure.message.contains("package") && failure.message.contains("source"));
         assert!(
             session
                 .alive
