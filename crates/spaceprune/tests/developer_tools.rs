@@ -80,6 +80,8 @@ fn developer_lifecycle_discovers_reuses_and_respects_independent_enablement() {
         legacy_inventory[0].handler_id,
         "builtin.system-linux/go-modcache"
     );
+    // The fixture exercises developer caches, not processes running on the CI host.
+    set_plugin_enabled("builtin.memory", false).unwrap();
     set_plugin_enabled("builtin.system-linux", false).unwrap();
     let tasks = discover_system_capabilities(&OperationContext::default()).unwrap();
     assert_eq!(tasks.len(), 4);

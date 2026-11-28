@@ -91,7 +91,7 @@ jobs:
             linker_variable: ""
             linker: ""
             artifact_path: dist/*.zip
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target == 'x86_64-pc-windows-msvc' && vars.SPACEPRUNE_WINDOWS_SIGNING_RUNNER || matrix.os }}
     env:
       BUILD_TARGET: ${{ matrix.target }}
     timeout-minutes: 45

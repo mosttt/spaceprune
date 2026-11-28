@@ -138,3 +138,5 @@ Windows 清理管道在取消时返回终止连接错误，避免逐行读取将
 测试与正式发布共用 `windows-native-package.py build --with-cli`；测试签名沿用本机开发证书，正式包使用目标设备信任的代码签名身份。最终 EXE 内嵌 MSI，直接 Cargo 构建不会自动制作安装器。构建脚本先编译／签名 helper 和 MSI，再设置 `SPACEPRUNE_WINDOWS_EMBED_PACKAGE` 与 `SPACEPRUNE_WINDOWS_PACKAGE_IDENTITY` 调用 Cargo；不从 `build.rs` 递归构建工作区。
 
 嵌入按 `CARGO_CFG_TARGET_OS=windows` 和目标架构校验，Linux/macOS 不读取或包含 MSI。运行时仅在需要安装组件时释放到当前登录私有的临时目录，核对固定摘要与 Authenticode 签名，并持有已验证文件直至 Installer 完成；随后清理临时文件。损坏的内嵌包不会降级使用相邻文件。普通目录访问不会释放或安装组件。许可证与文档仍可随发布归档提供。
+
+公开发版时，Windows 签名身份必须已在 runner 的证书存储中可用。仓库变量 SPACEPRUNE_WINDOWS_SIGNING_RUNNER 可指向已配置好该身份的专用签名 runner。该 runner 应仅允许受信发版工作流使用。工作流只读取证书指纹，无需导出私钥。
