@@ -178,5 +178,12 @@ jobs:
       - name: Run platform Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Use a physical temporary directory for macOS filesystem fixtures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/spaceprune-tests"
+          echo "TMPDIR=$(cd "$RUNNER_TEMP/spaceprune-tests" && pwd -P)" >> "$GITHUB_ENV"
+
       - name: Run platform tests
         run: cargo test --workspace --all-targets --locked

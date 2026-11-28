@@ -202,7 +202,8 @@ impl ServiceHandle {
     }
     fn service(&self, access: u32) -> io::Result<Self> {
         // SAFETY: The manager and terminated service name live throughout this call.
-        Self::new(unsafe { OpenServiceW(self.0, wide(READONLY_SERVICE_NAME).as_ptr(), access) })
+        let name = wide(READONLY_SERVICE_NAME);
+        Self::new(unsafe { OpenServiceW(self.0, name.as_ptr(), access) })
     }
     fn state(&self) -> io::Result<u32> {
         let mut status = SERVICE_STATUS_PROCESS::default();
@@ -467,16 +468,30 @@ pub fn install_readonly_service(
     helper: &TrustedExecutable,
     authorized_user_sid: &str,
 ) -> Result<(), ElevationError> {
+    install_readonly_service_with_progress(helper, authorized_user_sid, |_| {})
+}
+
+/// Register a verified helper, reporting the current stage without granting any additional rights.
+pub fn install_readonly_service_with_progress(
+    helper: &TrustedExecutable,
+    authorized_user_sid: &str,
+    mut stage: impl FnMut(ServiceInstallStep),
+) -> Result<(), ElevationError> {
+    stage(ServiceInstallStep::Verify);
     elevated_direct_build()?;
+    stage(ServiceInstallStep::Lock);
     let _lock = LifecycleLock::acquire()?;
+    stage(ServiceInstallStep::Verify);
     if !is_valid_windows_sid(authorized_user_sid)
         || !is_readonly_service_helper(helper)
         || helper.path().to_str().is_none()
     {
         return Err(ElevationError::Unavailable);
     }
+    stage(ServiceInstallStep::Manager);
     let manager = ServiceHandle::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
         .map_err(|_| ElevationError::Unavailable)?;
+    stage(ServiceInstallStep::Register);
     let access = SERVICE_QUERY_STATUS
         | SERVICE_QUERY_CONFIG
         | SERVICE_CHANGE_CONFIG
@@ -550,7 +565,9 @@ pub fn install_readonly_service(
         } else {
             service.set_command(&command, SERVICE_AUTO_START)?;
         }
+        stage(ServiceInstallStep::Account);
         registry::save(authorized_user_sid, helper.path())?;
+        stage(ServiceInstallStep::Start);
         if let Err(error) = service.start() {
             if error.raw_os_error()
                 == Some(windows_sys::Win32::Foundation::ERROR_SERVICE_REQUEST_TIMEOUT as i32)

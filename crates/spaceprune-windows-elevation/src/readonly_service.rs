@@ -13,8 +13,27 @@ pub use dispatcher::run_windows_service_dispatcher;
 pub use peer_access::allow_service_identity_query;
 pub use registry::{is_packaged_msix_process, read_readonly_service_config};
 pub use scm::{
-    install_readonly_service, query_readonly_service_status, uninstall_readonly_service,
+    install_readonly_service, install_readonly_service_with_progress,
+    query_readonly_service_status, uninstall_readonly_service,
 };
+
+/// Last operation reached by a service install. Values are stable helper exit codes.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceInstallStep {
+    /// Verify the installed helper and elevated caller.
+    Verify = 41,
+    /// Acquire the administrator-only lifecycle lock.
+    Lock = 42,
+    /// Connect to the local service control manager.
+    Manager = 43,
+    /// Create the registration or update a verified existing registration.
+    Register = 44,
+    /// Store the authorized Windows account and the trusted binary path.
+    Account = 45,
+    /// Start the service and wait for its running state.
+    Start = 46,
+}
 
 /// Stable SCM registration name.
 pub const READONLY_SERVICE_NAME: &str = "SpacePruneReadonlyService";

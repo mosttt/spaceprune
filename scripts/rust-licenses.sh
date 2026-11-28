@@ -43,7 +43,14 @@ python3 - "${temp_output}" <<'PYTHON'
 import sys
 from pathlib import Path
 path = Path(sys.argv[1])
-path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+data = path.read_bytes().replace(b"\r\n", b"\n")
+head, section = data.split(b"License texts\n-------------\n\n", 1)
+separator = b"\n\n" + b"-" * 79 + b"\n\n"
+# cargo-about can order equal SPDX IDs differently across hosts; preserve each notice byte-for-byte.
+blocks = section.split(separator)
+if blocks[-1] != b"" or any(not part.startswith(b"License: ") for part in blocks[:-1]):
+    raise SystemExit("unexpected notice template")
+path.write_bytes(head + b"License texts\n-------------\n\n" + separator.join(sorted(blocks[:-1]) + [b""]))
 PYTHON
 
 if [[ "${mode}" == "generate" ]]; then

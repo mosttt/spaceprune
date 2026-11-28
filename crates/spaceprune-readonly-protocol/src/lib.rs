@@ -200,9 +200,7 @@ fn run_from_arguments(args: impl IntoIterator<Item = OsString>) -> Option<i32> {
         #[cfg(windows)]
         HelperInvocation::ServiceRun => Some(i32::from(windows_service::run_service().is_err())),
         #[cfg(windows)]
-        HelperInvocation::ServiceInstall(sid) => {
-            Some(service_exit_code(windows_service::install_service(&sid)))
-        }
+        HelperInvocation::ServiceInstall(sid) => Some(windows_service::install_service(&sid)),
         #[cfg(windows)]
         HelperInvocation::ServiceUninstall => {
             Some(service_exit_code(windows_service::uninstall_service()))

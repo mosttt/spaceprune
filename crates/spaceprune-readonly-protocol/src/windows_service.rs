@@ -79,11 +79,16 @@ fn current_image() -> Result<TrustedExecutable, HelperError> {
     Ok(helper)
 }
 
-pub(crate) fn install_service(sid: &str) -> Result<(), ElevationError> {
-    install_readonly_service(
-        &current_image().map_err(|_| ElevationError::Unavailable)?,
-        sid,
-    )
+pub(crate) fn install_service(sid: &str) -> i32 {
+    let mut stage = ServiceInstallStep::Verify;
+    let Ok(helper) = current_image() else {
+        return stage as i32;
+    };
+    match install_readonly_service_with_progress(&helper, sid, |step| stage = step) {
+        Ok(()) => 0,
+        Err(ElevationError::TimedOut) => 75,
+        Err(_) => stage as i32,
+    }
 }
 pub(crate) fn uninstall_service() -> Result<(), ElevationError> {
     let _helper = current_image().map_err(|_| ElevationError::Unavailable)?;
