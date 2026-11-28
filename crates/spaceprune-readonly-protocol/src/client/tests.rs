@@ -258,7 +258,7 @@ fn cancellation_releases_an_in_flight_request_and_its_process() {
         requests: Arc::default(),
         launcher: Some(Arc::new(move |operation| {
             let mut command = Command::new("python3");
-            command.args(["-u", "-c", "import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); print('spaceprune-metadata-v6', flush=True); sys.stdin.read()"]);
+            command.args(["-u", "-c", "import os, pathlib, sys; print('spaceprune-metadata-v6', flush=True); sys.stdin.readline(); marker=pathlib.Path(sys.argv[1]); tmp=marker.with_suffix('.pending'); tmp.write_text(str(os.getpid())); tmp.replace(marker); sys.stdin.read()"]);
             command.arg(&pid_path);
             Connection::launch(&mut command, operation).map_err(Into::into)
         })),
@@ -278,7 +278,7 @@ fn cancellation_releases_an_in_flight_request_and_its_process() {
             Err(PermissionOutcome::Cancelled)
         );
     });
-    let pid = fs::read_to_string(pid_file).unwrap();
+    let pid: u32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     assert!(!service.is_active());
 }
