@@ -630,6 +630,22 @@ pub fn uninstall_readonly_service() -> Result<(), ElevationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elevated_service_setup_can_acquire_the_install_guard_and_open_scm_without_changes() {
+        if !crate::is_elevated() {
+            return;
+        }
+        let _guard = LifecycleLock::acquire().unwrap_or_else(|error| {
+            panic!(
+                "Could not acquire the protected installation lock: {error:?}, OS: {}",
+                io::Error::last_os_error()
+            )
+        });
+        let _manager = ServiceHandle::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
+            .expect("Cannot open Service Control Manager for service registration");
+    }
+
     #[test]
     fn pending_transitions_take_precedence_over_incomplete_configuration() {
         for state in [SERVICE_START_PENDING, SERVICE_STOP_PENDING] {
