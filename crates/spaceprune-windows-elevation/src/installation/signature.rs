@@ -80,3 +80,80 @@ fn with_verified_state<T>(
     }
     result
 }
+
+/// For a self-issued Authenticode signer, require the same certificate in the machine
+/// root store before offering a LocalSystem service. Issued signers still undergo normal
+/// WinVerifyTrust checks at startup. No user or machine trust store is modified.
+pub fn service_accepts_self_issued_signer(verified_der: &[u8]) -> bool {
+    use windows_sys::Win32::Security::Cryptography::*;
+    let Ok(length) = u32::try_from(verified_der.len()) else {
+        return false;
+    };
+    // SAFETY: CryptoAPI owns each returned context/store until the matching free/close.
+    // The DER input is borrowed for the duration of this call.
+    unsafe {
+        let leaf = CertCreateCertificateContext(X509_ASN_ENCODING, verified_der.as_ptr(), length);
+        if leaf.is_null() {
+            return false;
+        }
+        let eligible = (|| {
+            let info = (*leaf).pCertInfo.as_ref()?;
+            if CertCompareCertificateName(X509_ASN_ENCODING, &info.Issuer, &info.Subject) == 0 {
+                return Some(true);
+            }
+            let root: Vec<u16> = "ROOT".encode_utf16().chain(Some(0)).collect();
+            let store = CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                CERT_SYSTEM_STORE_LOCAL_MACHINE
+                    | CERT_STORE_OPEN_EXISTING_FLAG
+                    | CERT_STORE_READONLY_FLAG,
+                root.as_ptr().cast(),
+            );
+            if store.is_null() {
+                return None;
+            }
+            let matched = CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING,
+                0,
+                CERT_FIND_EXISTING,
+                leaf.cast(),
+                ptr::null(),
+            );
+            let same = matched.as_ref().is_some_and(|cert| {
+                cert.cbCertEncoded == length
+                    && !cert.pbCertEncoded.is_null()
+                    && std::slice::from_raw_parts(cert.pbCertEncoded, verified_der.len())
+                        == verified_der
+            });
+            if !matched.is_null() {
+                CertFreeCertificateContext(matched);
+            }
+            CertCloseStore(store, 0);
+            Some(same)
+        })()
+        .unwrap_or(false);
+        CertFreeCertificateContext(leaf);
+        eligible
+    }
+}
+
+#[cfg(test)]
+mod machine_trust_tests {
+    use super::*;
+    #[test]
+    fn invalid_signer_is_never_eligible() {
+        assert!(!service_accepts_self_issued_signer(&[]));
+        assert!(!service_accepts_self_issued_signer(b"not a certificate"));
+    }
+    #[test]
+    #[ignore = "Requires a signed test executable whose self-issued certificate is only trusted by the current user"]
+    fn a_current_user_only_signer_is_ineligible_for_a_service() {
+        let path = std::env::var_os("SPACEPRUNE_TEST_USER_SIGNED_EXE").unwrap();
+        let der = super::super::executable_signer_cert_der(Path::new(&path))
+            .expect("valid Authenticode signer");
+        assert!(!service_accepts_self_issued_signer(&der));
+    }
+}

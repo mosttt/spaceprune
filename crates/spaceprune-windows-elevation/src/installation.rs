@@ -2,6 +2,7 @@
 mod acl;
 mod pinned;
 mod signature;
+pub use signature::service_accepts_self_issued_signer;
 
 use pinned::PinnedFile;
 use std::{fs::File, path::Path};

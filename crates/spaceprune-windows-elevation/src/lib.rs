@@ -54,7 +54,7 @@ pub use host_process::{HostProcess, current_process_creation_time};
 #[cfg(target_os = "windows")]
 pub use installation::{
     SignedFile, TrustedExecutable, executable_signer_cert_der, is_admin_protected_executable,
-    verify_process_peer,
+    service_accepts_self_issued_signer, verify_process_peer,
 };
 #[cfg(windows)]
 mod readonly_service;
