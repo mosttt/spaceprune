@@ -15,8 +15,16 @@ pub(super) fn remove(
     binding: &DirectoryBinding,
     context: &OperationContext,
 ) -> super::Cleanup {
+    remove_with_command(Command::new(executable), binding, context)
+}
+
+fn remove_with_command(
+    mut command: Command,
+    binding: &DirectoryBinding,
+    context: &OperationContext,
+) -> super::Cleanup {
     let mut started = false;
-    let result = execute(executable, binding, context, &mut started);
+    let result = execute(&mut command, binding, context, &mut started);
     match result {
         Ok(removal) => super::Cleanup {
             removal,
@@ -43,7 +51,7 @@ pub(super) fn remove(
 }
 
 fn execute(
-    executable: &Path,
+    command: &mut Command,
     binding: &DirectoryBinding,
     context: &OperationContext,
     started: &mut bool,
@@ -59,13 +67,12 @@ fn execute(
             "Go cache worker request exceeds its budget",
         ));
     }
-    let mut command = Command::new(executable);
     command
         .arg(WORKER_ARGUMENT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut process = ProcessTree::spawn(&mut command)?;
+    let mut process = ProcessTree::spawn(command)?;
     let mut input = process.child_mut().stdin.take();
     crate::process::write_pipe(input.as_mut().expect("worker input"), &bytes, context)?;
     // Once the complete request is delivered, only a terminal report establishes no effects.
@@ -149,13 +156,14 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     fn run_script(body: &str) -> super::super::Cleanup {
         let temp = tempfile::tempdir().unwrap();
-        let script = temp.path().join("worker");
-        fs::write(&script, format!("#!/bin/sh\nread -r request\n{body}\n")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // Execute the installed shell, not a freshly written executable that could be
+        // temporarily busy while other parallel subprocess tests fork.
+        let mut worker = Command::new("/bin/sh");
+        worker.args(["-c", &format!("read -r request || exit 90\n{body}")]);
         let path = temp.path().join("cache");
         fs::create_dir(&path).unwrap();
         fs::write(path.join("keep"), b"must survive").unwrap();
@@ -164,7 +172,7 @@ mod tests {
             parent_identity: crate::filesystem::read_identity(temp.path()).unwrap(),
             identity: crate::filesystem::read_identity(&path).unwrap(),
         };
-        let result = remove(&script, &binding, &OperationContext::default());
+        let result = remove_with_command(worker, &binding, &OperationContext::default());
         assert_eq!(fs::read(path.join("keep")).unwrap(), b"must survive");
         result
     }
@@ -188,7 +196,11 @@ mod tests {
     fn lost_terminal_result_is_uncertain_even_when_readiness_was_lost() {
         for body in ["exit 1", r#"printf '%s\n' '{"kind":"ready"}'; exit 1"#] {
             let result = run_script(body);
-            assert!(result.unconfirmed);
+            assert!(
+                result.unconfirmed,
+                "missing terminal result: {:?}",
+                result.removal.error
+            );
             assert!(!crate::error::has_effects(
                 result.removal.error.as_ref().unwrap()
             ));
