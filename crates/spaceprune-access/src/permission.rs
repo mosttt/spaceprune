@@ -307,6 +307,18 @@ impl PermissionBroker {
     /// Invalidate leases and return cached native sessions for explicit platform shutdown.
     /// Owners must first stop in-flight users; handles are released outside the broker lock.
     pub fn revoke_sessions(&self) -> Result<Vec<NativeSession>, PermissionOutcome> {
+        self.drain_sessions(true)
+    }
+
+    /// Release native handles while remembering the same operation's prior refusal.
+    pub fn close_sessions(&self) -> Result<Vec<NativeSession>, PermissionOutcome> {
+        self.drain_sessions(false)
+    }
+
+    fn drain_sessions(
+        &self,
+        clear_refusals: bool,
+    ) -> Result<Vec<NativeSession>, PermissionOutcome> {
         let sessions = {
             let mut state = self
                 .state
@@ -314,7 +326,9 @@ impl PermissionBroker {
                 .map_err(|_| PermissionOutcome::AuthorizationUnavailable)?;
             state.epoch = state.epoch.wrapping_add(1);
             state.settings_pending.clear();
-            state.denied.clear();
+            if clear_refusals {
+                state.denied.clear();
+            }
             std::mem::take(&mut state.sessions)
         };
         self.changed.notify_all();

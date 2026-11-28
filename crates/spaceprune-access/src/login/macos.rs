@@ -417,19 +417,19 @@ mod tests {
     fn terminal_hangup_is_observed_without_consuming_input() {
         use std::{
             io::{Read, Write},
-            os::fd::FromRawFd,
+            net::Shutdown,
+            os::fd::OwnedFd,
+            os::unix::net::UnixStream,
         };
-        let mut descriptors = [0; 2];
-        // A local pipe has the same POLLHUP readiness contract; no controlling terminal is touched.
-        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
-        let mut reader = unsafe { File::from_raw_fd(descriptors[0]) };
-        let mut writer = unsafe { File::from_raw_fd(descriptors[1]) };
+        // An explicit half-close is deterministic even if other tests fork at the same time.
+        let (read_end, mut writer) = UnixStream::pair().unwrap();
+        let mut reader = File::from(OwnedFd::from(read_end));
         writer.write_all(b"input").unwrap();
         assert!(tty_alive(&reader, 100));
         let mut bytes = [0; 5];
         reader.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"input");
-        drop(writer);
+        writer.shutdown(Shutdown::Write).unwrap();
         assert!(!tty_alive(&reader, 100));
     }
 }

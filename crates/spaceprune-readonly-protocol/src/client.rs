@@ -117,7 +117,7 @@ impl MetadataService {
     /// An unconfirmed shutdown remains an error on repeated close and blocks new requests.
     pub fn close(&self) -> Result<(), PermissionOutcome> {
         self.requests
-            .close(|| release_connections(&self.broker, &self.requests))
+            .close(|| release_connections(&self.broker, &self.requests, false))
     }
 
     fn login_context(
@@ -143,7 +143,7 @@ impl MetadataService {
             let requests = Arc::downgrade(&self.requests);
             let binding = spaceprune_access::login::bind(operation, move || {
                 if let (Some(broker), Some(requests)) = (broker.upgrade(), requests.upgrade()) {
-                    let _ = requests.revoke_login(|| release_connections(&broker, &requests));
+                    let _ = requests.revoke_login(|| release_connections(&broker, &requests, true));
                 }
             })?;
             *current = Some((binding, operation.interaction));
@@ -604,8 +604,14 @@ impl MetadataService {
 fn release_connections(
     broker: &PermissionBroker,
     requests: &Requests,
+    revoke_login: bool,
 ) -> Result<(), PermissionOutcome> {
-    for session in broker.revoke_sessions()? {
+    let sessions = if revoke_login {
+        broker.revoke_sessions()?
+    } else {
+        broker.close_sessions()?
+    };
+    for session in sessions {
         if let Some(connection) = session.handle::<SharedConnection>() {
             requests.record_shutdown(connection.close());
         }
